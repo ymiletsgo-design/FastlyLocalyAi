@@ -1,0 +1,28 @@
+{
+  "profile_name": "PUBLIC EXAMPLE ONLY - copy to profile.local.json and fill from your test machine",
+  "source_commit": "aaa67e59aa4df87792b5448706e6a38388b7c9de",
+  "binary_sha256": null,
+  "weights_sha256": null,
+  "adapter_sha256": null,
+  "model_quant": "UD-IQ4_XS",
+  "cpu_name": null,
+  "gpu_name": "NVIDIA GeForce RTX 4060 Ti",
+  "driver": null,
+  "ssd_name": null,
+  "ram_gib": null,
+  "affinity": null,
+  "launch_flags": {
+    "backend": "cuda",
+    "ctx": 1048576,
+    "kv": "q4",
+    "threads": 6,
+    "parallel": 1,
+    "chunk": 512,
+    "mtp": 2,
+    "gpu": true,
+    "fast_cpu": true,
+    "mflashkv": true,
+    "cache_ram": 0,
+    "vram_margin": "640"
+  }
+}

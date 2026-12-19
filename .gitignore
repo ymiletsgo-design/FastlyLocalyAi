@@ -1,0 +1,33 @@
+# Reports and local machine identities
+*.json
+!/benchmark/profile.example.json
+!/docs/model-budget-example.json
+*.jsonl
+*.ndjson
+*.log
+*.trace
+/out/
+/results/
+/logs/
+
+# Credentials, credentials configuration and end-user materials
+.env
+.env.*
+*.pem
+*.key
+*credentials*
+*.gguf
+*.safetensors
+*.bin
+*.exe
+*.dll
+*.pdb
+*.zip
+*.patch
+
+# Local environment
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

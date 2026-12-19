@@ -1,0 +1,34 @@
+{
+  "quantity": "theoretical budgets, not measured speeds",
+  "assumptions": {
+    "gpu": "RTX 4060 Ti 8 GB",
+    "rate_goal": 100,
+    "conditional_MTP2_probabilities": [
+      0.8,
+      0.6
+    ],
+    "context_tokens": 1048576,
+    "base_T1_QSA_layers": 10,
+    "baseline_reported_tps": 42.7,
+    "cache_reuse": "not modeled; index is logical bytes per base T1 traversal; outside KV/verify/reuse"
+  },
+  "period_ms": 10.0,
+  "baseline_ms": 23.419203747072597,
+  "required_speedup": 2.34192037470726,
+  "required_savings_ms": 13.419203747072597,
+  "required_fraction_removed": 0.573,
+  "peak_MB_per_issued_token": {
+    "GDDR6_128b_18Gbps": 2880.0,
+    "DDR5_5200_two_channels_if_installed": 832.0,
+    "DDR4_3200_two_channels_if_installed": 512.0,
+    "PCIe4_x8_raw_one_way": 157.53846153846155,
+    "PCIe3_x8_raw_one_way": 78.76923076923077,
+    "NV2_reader_sequential_advertised_up_to": 35.0
+  },
+  "MTP2_mean_emitted_tokens_per_round_if_one_mandatory": 2.2800000000000002,
+  "MTP2_max_full_round_ms_at_goal": 22.800000000000004,
+  "full_hit_prob_if_8_independent_routed_experts_p_0_8": 0.1677721600000001,
+  "QSA_q8_T1_base_logical_index_B": 346030080,
+  "QSA_ms_if_all_index_bytes_hit_GDDR6_at_peak": 1.2014933333333333,
+  "no_overlap_illustrative_KV_ms_10_layers_each_64_cold_pages": 7.45
+}
