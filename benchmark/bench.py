@@ -73,20 +73,26 @@ def safe_json(blob):
         raise Invalid('invalid JSON in localhost response or metadata') from None
 
 class Local:
-    def __init__(self, host, port, timeout, key=''):
+    def __init__(self, host, port, timeout, key='', *, proof_nonce=None):
         if host not in LOOPBACK or type(port) is not int or not 1<=port<=65535:
             raise Invalid('only literal 127.0.0.1 or ::1 with an explicit valid port are allowed')
         if not math.isfinite(timeout) or not 0<timeout<=21600: raise Invalid('timeout must be in (0,21600] seconds')
         if key and (len(key)>4096 or any(not 33<=ord(c)<=126 for c in key)): raise Invalid('invalid key in FASTLY_BENCH_API_KEY')
+        if proof_nonce is not None and not ssd_1m.valid_nonce(proof_nonce):
+            raise Invalid('invalid benchmark proof nonce (expected 32 lowercase hex characters)')
         self.host,self.port,self.timeout,self.key=host,port,timeout,key
+        self._proof_nonce=proof_nonce
 
     def request(self, method, route, payload=None):
+        if self.host not in LOOPBACK: raise Invalid('benchmark destination must stay literal loopback')
         if (method,route) not in REQUEST_ROUTES: raise Invalid('route not part of local benchmark')
         body=None if payload is None else canonical(payload)
         if body is not None and len(body)>MAX_BODY: raise Invalid("benchmark body exceeds 8 MiB (audited server chat cap)")
         h={'Connection':'close','Accept':'text/event-stream' if method=='POST' else 'application/json'}
         if body is not None: h['Content-Type']='application/json'
         if self.key: h['Authorization']='Bearer '+self.key
+        if self._proof_nonce is not None and (method,route)==('POST','/v1/chat/completions'):
+            h['X-Fastly-Bench-Nonce']=self._proof_nonce
         # HTTPConnection does not consult the environment proxy or follow redirects.
         c=http.client.HTTPConnection(self.host,self.port,timeout=self.timeout)
         try:
@@ -243,7 +249,7 @@ def pair_delta(after,before,key):
         return d if min(d)>=0 else None
     return None
 
-def matching_log(log,start,m,model,identity=None):
+def matching_log(log,start,m,model,identity=None,*,read_proof=None):
     state={'effective_loop_passes':None,'loop_evidence':'no matched newly appended request/done log',
            'mflashkv_warnings_in_request_log':None}
     if log is None or start is None: return state
@@ -262,6 +268,8 @@ def matching_log(log,start,m,model,identity=None):
     if r[0]==d[0]==model and int(r[1])==int(d[1])==m['prompt_tokens'] and int(d[2])==m['cached_tokens'] and int(d[3])==m['completion_tokens'] and d[4]==m['finish']:
         state={'effective_loop_passes':int(r[2]),'loop_evidence':'matched local server request+done between start/end',
                'mflashkv_warnings_in_request_log':sum('MFlashKV WARNING:' in l for l in lines)}
+        if read_proof is not None:
+            state['engine_proof']=read_proof(lines,rs[0][0],ds[0][0])
     return state
 
 IDENTITY_STR = ('source_commit','binary_sha256','adapter_sha256','model_quant','cpu_name','gpu_name','driver','ssd_name','affinity','profile_name')

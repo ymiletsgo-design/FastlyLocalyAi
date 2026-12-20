@@ -22,6 +22,12 @@ VOCAB = ('track copper oak river road bridge clay brass clock blue bench photo n
 NATIVE_SOURCE = 'windows-file-noncached-io-v1'
 TEST_SOURCE = 'synthetic-fixture'
 TRACE_SCHEMA = 'fastlylocalyai.ssd1m.request.v1'
+ENGINE_SCHEMA = 'rustingstrata.mflashkv.io-proof.v1'
+ENGINE_LINE = re.compile(r'^(?:\[\d{2}:\d{2}:\d{2}\] )?mflashkv-io-proof-v1:(.*)$')
+ENGINE_PHASES = ('start','after_prefill','after_decode')
+ENGINE_COUNTS = ('completed_read_bytes','completed_write_bytes','logical_misses')
+ENGINE_TAINT = ('failed_operations','short_operations','eof_reads','overflow','unsettled',
+                'stage_truncations','stage_dropped_misses','rejected_ffi_calls')
 PROFILE_KEYS = ('source_commit', 'binary_sha256', 'adapter_sha256', 'weights_sha256', 'model_quant', 'gpu_name', 'driver', 'ssd_name')
 SNAPSHOT = ('read_pages', 'write_pages', 'errors')
 
@@ -33,6 +39,10 @@ class EvidenceError(ValueError):
 def need(ok, message):
     if not ok:
         raise EvidenceError(message)
+
+
+def valid_nonce(value):
+    return type(value) is str and re.fullmatch(r'[0-9a-f]{32}',value) is not None
 
 
 def configure(p):
@@ -49,7 +59,8 @@ def configure(p):
     p.add_argument('--ssd-budget-mib', type=int, required=True, help='Conservative additional allocated space required')
     p.add_argument('--reserve-mib', type=int, default=4096, help='Leave this much free in addition to the KV budget')
     sources = p.add_mutually_exclusive_group(required=True)
-    sources.add_argument('--native-trace', type=Path, help='Existing append-only trace; only newly completed records count')
+    sources.add_argument('--native-trace', type=Path, help='Existing append-only capture; only newly completed records count')
+    p.add_argument('--proof-nonce', help='Required with --native-trace: same 32 lowercase hex as ready session and server nonce')
     sources.add_argument('--http-only', action='store_true', help='Explicitly collect only unverified context evidence (exit 4)')
 
 
@@ -117,7 +128,7 @@ def ready_trace(path, plan, budget, logical_bytes):
     need(isinstance(obj, dict) and set(obj) == {'schema','source','session','page_count',*plan}
          and obj['schema'] == 'fastlylocalyai.ssd1m.ready.v1'
          and obj['source'] in (NATIVE_SOURCE, TEST_SOURCE)
-         and isinstance(obj['session'],str) and re.fullmatch(r'[0-9a-f]{32}',obj['session'])
+         and valid_nonce(obj['session'])
          and identity == plan, 'native capture ready record does not match chosen file/executable')
     pages = obj['page_count']
     need(type(pages) is int and 0 < pages*PAGE <= budget, 'declared SSD budget is smaller than the full native backing allocation')
@@ -151,7 +162,7 @@ def check_trace(x, row, plan):
               'working_set_peak_bytes', 'device_vram_peak_bytes', 'device_vram_total_bytes'}
     need(isinstance(x, dict) and set(x) == fields and x['schema'] == TRACE_SCHEMA, 'incomplete or unknown trace schema')
     need(x['source'] in (NATIVE_SOURCE, TEST_SOURCE), 'trace has no supported capture origin')
-    need(isinstance(x['session'], str) and re.fullmatch(r'[0-9a-f]{32}', x['session']), 'invalid trace session')
+    need(valid_nonce(x['session']), 'invalid trace session')
     need(all(x[k] == row[k] for k in ('request_id', 'input_sha256'))
          and all(x[k] == plan[k] for k in ('cache_path_sha256', 'binary_sha256')), 'trace belongs to another request, executable, or backing file')
     prompt = row['prompt_tokens']
@@ -178,6 +189,61 @@ def check_trace(x, row, plan):
             'start':native[0], 'end':native[2]}
 
 
+def read_engine_proof(lines, request, done):
+    rows = [(i,m[1]) for i,line in enumerate(lines) if (m := ENGINE_LINE.fullmatch(line))]
+    need(len(rows) == 1 and request < rows[0][0] < done,
+         'need one newly appended MFlashKV engine proof between request and done')
+    raw = rows[0][1].encode('utf-8')
+    need(0 < len(raw) <= TRACE_LIMIT, 'MFlashKV engine proof exceeds its record bound')
+    return strict_trace_json(raw)
+
+
+def check_engine_join(e, capture, ready, row, loop_passes, pages_per_block=None):
+    """Join the exact #2 log to #1 capture; never manufacture capture fields."""
+    fields = {'schema','run_nonce','request_id','loop_passes','rendered_tokens','runner_tokens',
+              'identical_prompt_ids','cached_tokens','prefill_done','decode_returned','ordered','page_bytes',
+              *ENGINE_PHASES}
+    need(isinstance(e,dict) and set(e) == fields and e['schema'] == ENGINE_SCHEMA,
+         'incomplete or unknown MFlashKV engine proof')
+    req = e['request_id']
+    need(valid_nonce(e['run_nonce']) and e['run_nonce'] == ready['session'] == capture['session']
+         and type(req) is str and re.fullmatch(r'chatcmpl-[0-9]{1,20}',req) is not None
+         and req == row['request_id'] == capture['request_id'],
+         'MFlashKV engine proof does not match the run nonce and request ID')
+    counts = {'rendered_tokens':row['prompt_tokens'], 'runner_tokens':row['prompt_tokens'],
+              'cached_tokens':row['cached_tokens'], 'loop_passes':loop_passes, 'page_bytes':PAGE}
+    need(all(type(e[k]) is int and e[k] == want for k,want in counts.items())
+         and all(e[k] is True for k in ('identical_prompt_ids','prefill_done','decode_returned','ordered')),
+         'MFlashKV engine proof does not show the same completed prefill and decode')
+    previous = None
+    for phase in ENGINE_PHASES:
+        snap = e[phase]
+        need(type(snap) is dict and set(snap) == {'unbuffered',*ENGINE_COUNTS,*ENGINE_TAINT}
+             and snap['unbuffered'] is True, 'missing or buffered MFlashKV engine snapshot')
+        nums = ints({k:snap[k] for k in (*ENGINE_COUNTS,*ENGINE_TAINT)}, (*ENGINE_COUNTS,*ENGINE_TAINT),
+                    'invalid MFlashKV completion counters')
+        need(not any(nums[k] for k in ENGINE_TAINT), 'MFlashKV engine proof reports failed or unsettled I/O')
+        need(previous is None or all(snap[k] >= previous[k] for k in ENGINE_COUNTS), 'MFlashKV engine counters reset')
+        need(capture[phase]['errors'] == 0, 'capture reports tainted I/O counters')
+        for field in ('read','write'):
+            completed = snap[f'completed_{field}_bytes']
+            need(completed % PAGE == 0 and completed // PAGE == capture[phase][f'{field}_pages'],
+                 'completed MFlashKV bytes do not match captured full-page counters')
+        if previous is not None:
+            misses = snap['logical_misses'] - previous['logical_misses']
+            reads = (snap['completed_read_bytes'] - previous['completed_read_bytes']) // PAGE
+            if misses == 0:
+                need(reads == 0, 'completed reads have no matching logical blocks')
+            else:
+                width, remainder = divmod(reads,misses)
+                need(remainder == 0 and width in (1,2)
+                     and (pages_per_block is None or width == pages_per_block),
+                     'completed reads are inconsistent with one fixed MFlashKV block width')
+                pages_per_block = width
+        previous = snap
+    return e['start'], e['after_decode'], pages_per_block
+
+
 def resting(d, model, ctx):
     return bool(d and type(d.get('slots')) is int and d['slots'] == 1
                 and type(d.get('busy')) is int and d['busy'] == 0 and d.get('ctx') == ctx
@@ -201,6 +267,10 @@ def redacted(report, core):
 
 
 def run(a, core):
+    if a.native_trace:
+        need(valid_nonce(a.proof_nonce), '--native-trace requires --proof-nonce (32 lowercase hex characters)')
+    else:
+        need(a.proof_nonce is None, '--proof-nonce belongs only to --native-trace')
     need(1 <= a.port <= 65535 and 1 <= a.timeout <= 21600 and 32 <= a.max_tokens <= 256, 'invalid port/timeout/output cap')
     need(1 <= a.ssd_budget_mib <= 2**30 and 4096 <= a.reserve_mib <= 2**30, 'declare a positive SSD budget and at least 4096 MiB reserve')
     kv, log = existing(a.nvme_path), existing(a.server_log)
@@ -215,8 +285,9 @@ def run(a, core):
     initial_free = free_space(kv, min_bytes)
     trace_identity = signature(trace) if trace else None
     ready = ready_trace(trace, plan, a.ssd_budget_mib*MIB, kv.stat().st_size) if trace else None
+    need(ready is None or ready['session'] == a.proof_nonce, 'proof nonce does not match the ready capture session')
     text, expected = payload_text(a.filler_words, a.seed, core.sha)
-    client = core.Local(a.host, a.port, a.timeout, os.environ.get('FASTLY_BENCH_API_KEY',''))
+    client = core.Local(a.host, a.port, a.timeout, os.environ.get('FASTLY_BENCH_API_KEY',''), proof_nonce=a.proof_nonce)
     server = core.server_config(client)
     model, ctx = server['model'], server['declared_server_ctx']
     need(ctx >= FLOOR+a.max_tokens, 'declared context cannot hold 1,000,000 prompt tokens plus answer')
@@ -236,6 +307,7 @@ def run(a, core):
               'request_sha256':core.sha(wire), 'input_sha256':core.sha(text.encode()), 'seed':a.seed,
               'filler_words_approximation':a.filler_words, 'wire_bytes':len(wire), 'initial_free_bytes':initial_free,
               'min_free_before_pass_bytes':min_bytes,'passes':[]}
+    pages_per_block = None
     for reg in ('cold_prefix', 'warm_prefix'):
         row = {'regime':reg,'input_sha256':report['input_sha256']}
         report['passes'].append(row)
@@ -263,7 +335,8 @@ def run(a, core):
                      and row['request_id'] != first['request_id'], 'warm run is replayed, under-filled or reused less than 90%')
             need(row['finish'] == 'stop' and not row['reasoning_chars_not_tokens'] and returned.strip() == expected,
                  'ordered canary retrieval failed or response did not cleanly stop')
-            provenance = core.matching_log(log,log_anchor[1],row,model,identity=log_anchor[0])
+            provenance = core.matching_log(log,log_anchor[1],row,model,identity=log_anchor[0],
+                                           read_proof=read_engine_proof if trace else None)
             need(provenance['effective_loop_passes'] == a.loop_passes
                  and provenance['mflashkv_warnings_in_request_log'] == 0, 'missing matched request/done, wrong loop_T or MFlashKV warning')
             need(signature(kv) == kv_id, 'backing file replaced during request')
@@ -271,9 +344,16 @@ def run(a, core):
             row['effective_loop_passes'] = provenance['effective_loop_passes']
             row['canaries_exact'] = True
             if trace:
-                row['trace'] = check_trace(new_trace(trace,trace_anchor), row, plan)
+                capture = new_trace(trace,trace_anchor)
+                row['trace'] = check_trace(capture, row, plan)
                 need(all(row['trace'][k] == ready[k] for k in ('source','session')),
                      'trace record does not match the preflight session/capture source')
+                engine_start, engine_end, pages_per_block = check_engine_join(
+                    provenance['engine_proof'], capture, ready, row, a.loop_passes, pages_per_block)
+                if reg == 'warm_prefix':
+                    need(engine_start == prior_engine_end, 'engine snapshot changed between cold and warm passes')
+                prior_engine_end = engine_end
+                row['engine_proof_correlated'] = True
                 if reg == 'cold_prefix':
                     need(row['trace']['prefill_io']['write_bytes'] > 0, 'no completed NVMe spill during cold prefill')
                 else:
@@ -295,5 +375,7 @@ def run(a, core):
     if report['passes'][0]['trace']['source'] == TEST_SOURCE:
         report['status'] = 'synthetic_only'
         return redacted(report,core), 4
-    report['status'] = 'native_capture_consistent_not_independently_verified'
-    return redacted(report,core), 0
+    # Both files are operator-supplied; a native-looking label is not an
+    # attestation. Do not issue a native pass until the collector is verified.
+    report['status'] = 'capture_join_consistent_native_unverified'
+    return redacted(report,core), 4
