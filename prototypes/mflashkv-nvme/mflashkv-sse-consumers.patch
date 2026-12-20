@@ -1,0 +1,458 @@
+diff --git a/src/web/index.html b/src/web/index.html
+index 55627a3..4998db4 100644
+--- a/src/web/index.html
++++ b/src/web/index.html
+@@ -185,7 +185,7 @@ body.showfiles #fbtn, body.showrun #csys { color: var(--accent); border-color: v
+ .umsg textarea { margin: 0 0 6px; }
+ .umsg > button { margin-right: 6px; }
+ .a { overflow-wrap: anywhere; }
+-.a.error .body { color: var(--bad); padding: 8px 10px; border: 1px solid var(--bad); background: color-mix(in srgb, var(--bad) 8%, transparent); }
++.a.error:not(.stream-failed) .body, .a .stream-error { color: var(--bad); padding: 8px 10px; border: 1px solid var(--bad); background: color-mix(in srgb, var(--bad) 8%, transparent); }
+ .body > :first-child { margin-top: 0; } .body > :last-child { margin-bottom: 0; }
+ .body p, .body ul, .body ol { margin: 0 0 10px; }
+ .body h3 { font-size: 1em; margin: 14px 0 6px; color: var(--accent); }
+@@ -1324,7 +1324,7 @@ $('csys').onclick = () => { dock('run'); $('csystem').focus(); };
+ // Export and import.
+ const download = (name, text, type) => { const a = el('a'); a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
+ const pack = list => JSON.stringify({ version: 2, chats: list }, null, 1);
+-const chatMd = c => `# ${c.title}\n\n` + path(c).filter(m => (m.role === 'tool' || !m.error) && (m.content || m.role !== 'assistant')).map(m => m.role === 'tool' ? `**${m.error ? 'tool failed' : 'tool'} ${m.name}:**\n\n~~~\n${m.content}\n~~~` : m.compact ? `**summary of the chat so far:**\n\n${m.content}` : `**${m.role === 'user' ? 'you' : 'model'}:**\n\n${m.content}`).join('\n\n---\n\n') + '\n';
++const chatMd = c => `# ${c.title}\n\n` + path(c).map(usableMessage).filter(m => m && (m.content || m.role !== 'assistant')).map(m => m.role === 'tool' ? `**${m.error ? 'tool failed' : 'tool'} ${m.name}:**\n\n~~~\n${m.content}\n~~~` : m.compact ? `**summary of the chat so far:**\n\n${m.content}` : `**${m.role === 'user' ? 'you' : 'model'}:**\n\n${m.content}`).join('\n\n---\n\n') + '\n';
+ // Takes chats from an export file (version 1: msgs, version 2: nodes); an existing chat is replaced only by a newer one.
+ // Throws on any other file. Every node's parent must come before it, so a file cannot make a loop. With `reid` (the disk
+ // store), a chat whose id the server would refuse gets a new one. The chats taken are marked to be saved.
+@@ -1841,9 +1841,15 @@ function draw(box, list, end, pick) {
+     }
+     // A reply that only called tools has no text of its own: its tool blocks follow. Its versions still get a switcher.
+     if (m.calls?.length && !m.content && !m.think) { const v = vers(m, pick), d = el('div', 'meta'); if (v) { d.append(v); put(d); } return; }
+-    const a = el('div', 'a' + (m.error ? ' error' : '') + (m === end ? ' last' : '')), b = el('div', 'body');
++    const a = el('div', 'a' + (m.error ? ' error' : '') + (m.streamError ? ' stream-failed' : '') + (m === end ? ' last' : '')), b = el('div', 'body');
+     a.dataset.nid = m.nid;
+-    if (m.error) b.textContent = m.content; else body(b, m, false);
++    if (m.streamError) {
++      body(b, m, false);
++      const note = el('p', 'stream-error');
++      note.setAttribute('role', 'alert');
++      note.textContent = m.streamError;
++      b.append(note);
++    } else if (m.error) b.textContent = m.content; else body(b, m, false);
+     a.append(b, metaLine(m, m === end, pick));
+     put(a);
+   });
+@@ -1888,11 +1894,18 @@ $('new').onclick = () => { halt(); cur = null; pendingImages = []; renderPreview
+ // Asks for a reply to the chat. `cont` continues the last reply instead: the server takes an assistant message at the
+ // end of the request as the start of its answer and returns only the new text.
+ // The chat as the API takes it. `open` is the reply being continued (its thinking goes along).
++function usableMessage(m) {
++  // A tool failure is the tool's answer; a failed assistant attempt is not.
++  if (!m.error || m.role === 'tool') return m;
++  // Continue edits an existing node. Do not lose the old text that the
++  // model already received; only exclude the failed extension.
++  if (m.role === 'assistant' && m.streamError && Number.isSafeInteger(m.streamPrefix) && m.streamPrefix > 0) {
++    return { role: m.role, content: m.content.slice(0, m.streamPrefix) };
++  }
++  return null;
++}
+ function wire(msgs, open) {
+-  // `error` means two different things. On an assistant message the turn never happened, so there is nothing to send.
+-  // On a tool message it means the tool failed, and that failure is the answer the model is waiting for: dropping it
+-  // leaves the call unanswered, and a model with an unanswered call repeats the same call instead of noticing.
+-  return msgs.filter(x => !x.error || x.role === 'tool').map(x => {
++  return msgs.map(usableMessage).filter(Boolean).map(x => {
+     const imgs = x.images || [];
+     if (imgs.length) return { role: x.role, content: [{ type: 'text', text: x.content }, ...imgs.map(url => ({ type: 'image_url', image_url: { url } }))] };
+     // Say it is an error in the text too: a failed result otherwise looks like a payload that happens to be prose.
+@@ -1901,6 +1914,11 @@ function wire(msgs, open) {
+     return x === open && x.think ? { role: x.role, content: x.content, reasoning_content: x.think } : { role: x.role, content: x.content };
+   });
+ }
++function streamErrorText(error) {
++  if (error?.type === 'mflashkv_io_error') return 'The SSD cache failed. Restart RustingStrata with a fresh scratch path, then regenerate the reply.';
++  const detail = typeof error === 'string' ? error : error?.message;
++  return typeof detail === 'string' && detail.trim() ? detail : 'The server ended the stream with an error.';
++}
+ // `round` counts the tool rounds of this reply: after the model's tool calls ran, `reply` asks again with the results.
+ // `set` (from `runSet`) gives the settings of this reply only; by default the current ones. With `sum` {extra, keep,
+ // before} the reply is a summary of the chat instead (`compact`): a node {compact, keep, n} that later requests start from.
+@@ -1910,6 +1928,7 @@ async function reply(cont, round = 0, set = runSet(), sum) {
+   const { sys, msgs } = prompt(chat, base), pick0 = node(chat, chat.leaf)?.pick;
+   const m = cont ? path(chat).at(-1) : { role: 'assistant', content: '', think: '', model: $('model').value, set, ...(sum ? { compact: true, keep: sum.keep, n: msgs.length } : {}) };
+   if (cont) m.content = m.content.trimEnd();
++  const streamPrefix = cont ? m.content.length : 0;
+   const history = wire(msgs, m).concat(sum ? [{ role: 'user', content: SUMQ + (sum.extra ? '\n\n' + sum.extra : '') }] : []);
+   const ts = !cont && !sum && $('tools').checked ? toolset() : { defs: [], by: {} };
+   if (!cont) add(chat, m);
+@@ -1919,7 +1938,7 @@ async function reply(cont, round = 0, set = runSet(), sum) {
+   if (cont) body(b, m, true); else b.innerHTML = '<span class="caret"></span>';
+   busy = new AbortController();
+   $('send').innerHTML = ic('stop') + 'stop';
+-  let usage = null, tr = 0, t1 = 0, n = 0, err = null, finish = 'abort';
++  let usage = null, tr = 0, t1 = 0, n = 0, err = null, finish = 'abort', streamError = null, rd, sawDone = false;
+   const t0 = performance.now();
+   try {
+     const r = await fetch('/v1/chat/completions', { method: 'POST', headers: headers(), signal: busy.signal, body: JSON.stringify({
+@@ -1927,7 +1946,8 @@ async function reply(cont, round = 0, set = runSet(), sum) {
+       stream: true, stream_options: { include_usage: true }, ...fields(set), ...(ts.defs.length ? { tools: ts.defs } : {}),
+     }) });
+     if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error?.message || r.statusText); }
+-    const rd = r.body.getReader(), dec = new TextDecoder();
++    rd = r.body.getReader();
++    const dec = new TextDecoder();
+     let buf = '';
+     for (;;) {
+       const { value, done } = await rd.read();
+@@ -1936,8 +1956,14 @@ async function reply(cont, round = 0, set = runSet(), sum) {
+       let i;
+       while ((i = buf.indexOf('\n\n')) >= 0) {
+         const line = buf.slice(0, i); buf = buf.slice(i + 2);
+-        if (!line.startsWith('data: ') || line === 'data: [DONE]') continue;
+-        const j = JSON.parse(line.slice(6)), c = j.choices?.[0], d = c?.delta || {};
++        if (line === 'data: [DONE]') { sawDone = true; continue; }
++        if (!line.startsWith('data: ')) continue;
++        const j = JSON.parse(line.slice(6));
++        if (j.error != null) {
++          streamError = streamErrorText(j.error);
++          throw new Error(streamError);   // a terminal error does not wait for [DONE] or EOF
++        }
++        const c = j.choices?.[0], d = c?.delta || {};
+         if (j.usage) usage = j.usage;
+         if (c?.finish_reason) finish = c.finish_reason;
+         for (const t of d.tool_calls || []) {
+@@ -1961,12 +1987,33 @@ async function reply(cont, round = 0, set = runSet(), sum) {
+         }
+       }
+     }
+-  } catch (e) { if (e.name !== 'AbortError') err = e.message; }
++    if (!sawDone) {
++      if (busy.signal.aborted) finish = 'abort';
++      else {
++        streamError = 'The server closed the stream before the reply finished. Regenerate to try again.';
++        throw new Error(streamError);
++      }
++    }
++  } catch (e) {
++    if (e.name === 'AbortError') finish = 'abort';
++    else err = e.message;
++    // Do not wait for a server that sent an error but kept its socket open.
++    if (rd) void rd.cancel().catch(() => {});
++  } finally { rd?.releaseLock(); }
+   busy = null; live = null;
+   $('send').innerHTML = ic('send') + 'send';
+-  const why = err === 'no model loaded' ? 'No model is loaded. Pick one in the list at the top.' : err === 'Failed to fetch' ? 'The server is not reachable. Is rustingstrata still running?' : 'The server answered: ' + err;
++  const why = streamError || (err === 'no model loaded' ? 'No model is loaded. Pick one in the list at the top.' : err === 'Failed to fetch' ? 'The server is not reachable. Is rustingstrata still running?' : 'The server answered: ' + err);
+   status(err ? why : '', !!err);
+-  if (err && !m.content && !m.think) { m.error = true; m.content = why; }
++  if (streamError) {
++    // Keep what already appeared in this chat, but never send it back as a
++    // finished assistant turn or run a tool from the failed response.
++    m.error = true;
++    m.streamError = streamError;
++    if (streamPrefix) m.streamPrefix = streamPrefix;
++    m.finish = finish = 'error';
++    delete m.meta;
++    delete m.used;
++  } else if (err && !m.content && !m.think) { m.error = true; m.content = why; }
+   else {
+     m.finish = finish;
+     const first = tr || t1;   // first token of any kind: usage counts thinking tokens too
+diff --git a/tools/qwen4_long_context/test_workload.py b/tools/qwen4_long_context/test_workload.py
+index 3ba58d8..7087613 100644
+--- a/tools/qwen4_long_context/test_workload.py
++++ b/tools/qwen4_long_context/test_workload.py
+@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
+ 
+ from check_code import check
+ from run import monitor
+-from workload import make_request, stream
++from workload import MFlashKvStreamError, make_request, stream
+ 
+ 
+ class WorkloadTests(unittest.TestCase):
+@@ -81,6 +81,29 @@ class WorkloadTests(unittest.TestCase):
+         self.assertEqual(result["tool_calls"][0]["function"], {"name": "report_checksums", "arguments": "{}"})
+         self.assertEqual(result["usage"]["prompt_tokens"], 10)
+ 
++    def test_typed_scratch_error_is_terminal_before_or_after_partial_reply(self):
++        partial = {"choices": [{"delta": {"content": "previous text"}, "finish_reason": "stop"}],
++                   "usage": {"prompt_tokens": 10}, "timings": {"cache_n": 0}}
++        for leading in ([], [partial]):
++            with self.subTest(leading=bool(leading)):
++                def lines():
++                    for event in [*leading, {"error": {"type": "mflashkv_io_error", "message": "scratch read failed"}}]:
++                        yield ("data: " + json.dumps(event) + "\n").encode()
++                    self.fail("the checker read past a terminal error")
++                with patch("workload.local_response", return_value=nullcontext(lines())), \
++                     self.assertRaisesRegex(MFlashKvStreamError, "^mflashkv_io_error: scratch read failed$"):
++                    stream(18989, {})
++
++    def test_unknown_error_or_missing_done_cannot_pass_after_a_finish_chunk(self):
++        complete_looking = {"choices": [{"delta": {"content": "previous text"}, "finish_reason": "stop"}],
++                            "usage": {"prompt_tokens": 10}, "timings": {"cache_n": 0}}
++        event = ("data: " + json.dumps(complete_looking) + "\n").encode()
++        tail = [b'data: {"error":{"type":"another_error","message":"unrelated"}}\n', b'data: [DONE]\n']
++        for lines in ([event], [event, *tail]):
++            with self.subTest(lines=len(lines)), patch("workload.local_response", return_value=nullcontext(lines)), \
++                 self.assertRaisesRegex(ValueError, "^Incomplete streamed response$"):
++                stream(18989, {})
++
+     def test_wrong_lookup_and_unsupported_calls_fail_the_function_check(self):
+         for body in ("return []", "return print(registry)"):
+             with self.subTest(body=body), self.assertRaises(ValueError):
+diff --git a/tools/qwen4_long_context/workload.py b/tools/qwen4_long_context/workload.py
+index e1accab..7587f5d 100644
+--- a/tools/qwen4_long_context/workload.py
++++ b/tools/qwen4_long_context/workload.py
+@@ -81,10 +81,15 @@ def local_response(port, path, payload=None):
+         connection.close()
+ 
+ 
++class MFlashKvStreamError(RuntimeError):
++    """The local server terminated the SSE response with a scratch I/O failure."""
++
++
+ def stream(port, body):
+     payload = json.dumps(body).encode()
+     start = time.monotonic()
+     ttft = None
++    saw_done = False
+     calls, chunks = {}, []
+     finish, timings, usage = None, None, None
+     with local_response(port, "/v1/chat/completions", payload) as response:
+@@ -93,8 +98,17 @@ def stream(port, body):
+                 continue
+             data = line[6:].strip()
+             if data == b"[DONE]":
++                saw_done = True
+                 break
+             event = json.loads(data)
++            error = event.get("error")
++            if isinstance(error, dict) and error.get("type") == "mflashkv_io_error":
++                message = error.get("message")
++                if not isinstance(message, str) or not message.strip():
++                    message = "MFlashKV scratch I/O failed"
++                raise MFlashKvStreamError(f"mflashkv_io_error: {message}")
++            if error is not None:
++                raise ValueError("Incomplete streamed response")
+             timings = event.get("timings") or timings
+             usage = event.get("usage") or usage
+             for choice in event.get("choices", []):
+@@ -115,7 +129,7 @@ def stream(port, body):
+                 if visible and ttft is None:
+                     ttft = time.monotonic() - start
+                 finish = choice.get("finish_reason") or finish
+-    if ttft is None or not finish or not timings or not usage:
++    if not saw_done or ttft is None or not finish or not timings or not usage:
+         raise ValueError("Incomplete streamed response")
+     return {"ttft_seconds": ttft, "wall_seconds": time.monotonic() - start, "finish": finish,
+             "tool_calls": list(calls.values()), "content": "".join(chunks), "usage": usage, "timings": timings}
+diff --git a/tests/web_sse.mjs b/tests/web_sse.mjs
+new file mode 100644
+index 0000000..049222b
+--- /dev/null
++++ b/tests/web_sse.mjs
+@@ -0,0 +1,206 @@
++// node --test tests/web_sse.mjs
++// Exercise the exact inline UI functions over a real local HTTP SSE response.
++// Only DOM/Markdown primitives and unrelated chat services are stubbed.
++import assert from 'node:assert/strict';
++import { once } from 'node:events';
++import { readFileSync } from 'node:fs';
++import { createServer } from 'node:http';
++import { setTimeout as delay } from 'node:timers/promises';
++import { createContext, runInContext } from 'node:vm';
++import { test } from 'node:test';
++
++const page = readFileSync(new URL('../src/web/index.html', import.meta.url), 'utf8');
++function part(first, next) {
++  const a = page.indexOf(first), b = page.indexOf(next, a + first.length);
++  assert(a >= 0 && b > a, first);
++  return page.slice(a, b);
++}
++const code = [
++  part('function draw(box, list, end, pick)', '// Nodes drawn before'),
++  part('const chatMd =', '// Takes chats from an export file'),
++  part('// The chat as the API takes it.', '// Runs one tool call'),
++  part('async function send(text, auto)', '// A new reply to the user message'),
++].join('\n');
++
++class El {
++  constructor(tag, cls, html) {
++    Object.assign(this, { tag, cls: cls || '', innerHTML: html, children: [], dataset: {}, isConnected: true, attrs: {} });
++    this.classList = { add: name => { this.cls += ' ' + name; }, contains: name => this.cls.split(' ').includes(name) };
++  }
++  append(...children) { for (const c of children) { this.children.push(c); c.parent = this; } }
++  remove() { if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this); }
++  setAttribute(k, v) { this.attrs[k] = v; }
++  querySelectorAll(selector) {
++    return this.children.flatMap(c => [...(c.classList.contains(selector.slice(1)) ? [c] : []), ...c.querySelectorAll(selector)]);
++  }
++  querySelector(selector) { return this.querySelectorAll(selector)[0]; }
++}
++
++const frame = value => 'data: ' + JSON.stringify(value) + '\n\n';
++const role = frame({ choices: [{ delta: { role: 'assistant' } }] });
++const partial = frame({ choices: [{ delta: { content: 'déjà écrit', reasoning_content: 'thought' } }] });
++const tool = frame({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'tc', function: { name: 'must_not_run', arguments: '{}' } }] },
++  finish_reason: 'tool_calls' }], usage: { prompt_tokens: 7, completion_tokens: 2 } });
++const success = frame({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 2 } });
++const typed = frame({ error: { type: 'mflashkv_io_error', message: 'scratch read failed' } });
++const markup = '<img src=x onerror=alert(1)> & text';
++const generic = frame({ error: { type: 'other', message: markup } });
++
++async function fixture(t, chunks, keepOpen) {
++  let onClose;
++  const closed = new Promise(resolve => { onClose = resolve; });
++  const server = createServer(async (req, res) => {
++    req.resume();
++    assert.equal(req.url, '/v1/chat/completions');
++    assert.equal(req.method, 'POST');
++    res.once('close', onClose);
++    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
++    const data = Buffer.from(chunks);
++    let at = data.indexOf(0xc3); // split the first multibyte character, or a token in the early error
++    if (at < 0) at = 8;
++    res.write(data.subarray(0, at + 1));
++    await delay(15);
++    if (!res.destroyed) {
++      res.write(data.subarray(at + 1));
++      if (!keepOpen) res.end();
++    }
++  });
++  server.listen(0, '127.0.0.1');
++  await once(server, 'listening');
++  t.after(() => { server.closeAllConnections(); server.close(); });
++  const url = `http://127.0.0.1:${server.address().port}`;
++  const events = {}, ids = new Map(), cur = { nodes: [] };
++  const id = name => {
++    if (!ids.has(name)) ids.set(name, new El('div'));
++    return ids.get(name);
++  };
++  id('model').value = 'fixture';
++  const ui = createContext({
++    AbortController, TextDecoder, performance, cur, busy: null, live: null, pendingImages: [],
++    $: id, el: (tag, cls, html) => new El(tag, cls, html), ic: () => '',
++    fetch: async (route, request) => {
++      const r = await fetch(url + route, request);
++      events.body = r.body;
++      const rd = r.body.getReader();
++      return { ok: r.ok, body: { getReader: () => ({
++        read: () => rd.read(), releaseLock: () => rd.releaseLock(),
++        cancel: () => { events.cancels = (events.cancels || 0) + 1; return rd.cancel(); },
++      }) } };
++    },
++    path: c => c.nodes,
++    node: (c, n) => c.nodes.find(m => m.nid === n),
++    add: (c, m) => { m.nid = String(c.nodes.length + 1); c.leaf = m.nid; c.nodes.push(m); return m; },
++    prompt: c => ({ msgs: c.nodes }),
++    runSet: () => ({}), fields: () => ({}), headers: () => ({}), projOf: () => null, sysJoin: () => null,
++    isNew: () => false, dim: new Set(), known: [], modelLabel: m => m,
++    metaLine: () => new El('div', 'meta'), body: (el, m) => { el.visible = m.content; el.think = m.think; },
++    show: () => { const box = id('msgs'); box.children = []; ui.draw(box, cur.nodes, cur.nodes.at(-1)); },
++    status: (text, bad) => { events.status = { text, bad }; },
++    save: c => { if (c) events.saved = JSON.parse(JSON.stringify(c.nodes)); },
++    secs: x => String(x), sbar() {}, stats() {}, renderPreview() {},
++    autoCompact: async () => true,
++    runs: async () => { await ui.reply(false); return true; },
++    runTool: () => assert.fail('a failed reply tried to run its tool call'),
++  });
++  id('tools').checked = true;
++  ui.toolset = () => ({ defs: [] });
++  runInContext(code, ui, { filename: 'src/web/index.html (inline functions)' });
++  return { ui, events, cur, id, closed };
++}
++
++for (const [name, lead, error, expected] of [
++  ['early typed failure', '', typed, ''],
++  ['typed failure after partial text, tool and usage', role + partial + tool, typed, 'déjà écrit'],
++  ['untrusted generic message renders literally', role + partial, generic, 'déjà écrit'],
++]) {
++  test(name, { timeout: 5000 }, async t => {
++    // No [DONE] or EOF: only detecting the error can end this request.
++    const { ui, events, cur, id, closed } = await fixture(t, lead + error, true);
++    assert.equal(await ui.send('fixture'), false);
++    await closed;
++    const m = cur.nodes.at(-1);
++    assert.equal(m.content, expected);
++    assert.equal(m.think, expected ? 'thought' : '');
++    assert.equal(m.finish, 'error');
++    assert.equal(m.error, true);
++    assert.equal(m.calls, undefined);
++    assert.equal(m.meta, undefined);
++    assert.equal(m.used, undefined);
++    assert.equal(ui.wire(cur.nodes).length, 1, 'the next request must not resend a failed assistant turn');
++    assert.deepEqual(events.saved.at(-1), JSON.parse(JSON.stringify(m)));
++    assert.equal(ui.busy, null);
++    assert.equal(ui.live, null);
++    assert.equal(id('send').innerHTML, 'send');
++    assert.equal(events.cancels, 1);
++    assert.equal(events.body.locked, false);
++    const note = id('msgs').querySelector('.stream-error');
++    assert.equal(note.attrs.role, 'alert');
++    assert.equal(note.innerHTML, undefined, 'error text may not be parsed as HTML');
++    assert.equal(note.textContent, m.streamError);
++    assert.deepEqual(events.status, { text: note.textContent, bad: true });
++    if (error === generic) assert.equal(note.textContent, markup);
++    else assert.match(note.textContent, /SSD cache failed.*Restart RustingStrata.*fresh scratch path/);
++  });
++}
++
++test('normal stream retains content, usage and success on [DONE]', { timeout: 5000 }, async t => {
++  const { ui, events, cur, id } = await fixture(t, ': keep-alive\n\n' + role + partial + success + 'data: [DONE]\n\n', false);
++  assert.equal(await ui.send('fixture'), true);
++  const m = cur.nodes.at(-1);
++  assert.equal(m.content, 'déjà écrit');
++  assert.equal(m.think, 'thought');
++  assert.equal(m.finish, 'stop');
++  assert.equal(m.used, 9);
++  assert.equal(m.error, undefined);
++  assert.equal(id('msgs').querySelector('.stream-error'), undefined);
++  assert.equal(events.cancels, undefined);
++  assert.equal(events.body.locked, false);
++  assert.equal(id('send').innerHTML, 'send');
++});
++
++test('EOF after an apparent finish cannot report success without [DONE]', { timeout: 5000 }, async t => {
++  const { ui, events, cur, id } = await fixture(t, role + partial + success, false);
++  assert.equal(await ui.send('fixture'), false);
++  const m = cur.nodes.at(-1);
++  assert.equal(m.content, 'déjà écrit');
++  assert.equal(m.error, true);
++  assert.equal(m.finish, 'error');
++  assert.equal(m.used, undefined);
++  assert.match(id('msgs').querySelector('.stream-error').textContent, /closed the stream before the reply finished/);
++  assert.equal(events.body.locked, false);
++});
++
++test('failed Continue preserves the old prefix in history and export, not the failed suffix', { timeout: 5000 }, async t => {
++  const { ui, cur, id, closed } = await fixture(t, role + partial + typed, true);
++  const initial = 'earlier accepted text ';
++  cur.nodes.push({ nid: 'q', role: 'user', content: 'fixture' },
++    { nid: 'a', role: 'assistant', content: initial, think: '', finish: 'length' });
++  cur.leaf = 'a';
++  await ui.reply(true);
++  await closed;
++  const m = cur.nodes.at(-1);
++  assert.equal(m.content, initial.trimEnd() + 'déjà écrit');
++  assert.equal(m.error, true);
++  assert.equal(m.finish, 'error');
++  assert.equal(ui.wire(cur.nodes).at(-1).content, initial.trimEnd());
++  const md = runInContext('chatMd(cur)', ui);
++  assert.match(md, /earlier accepted text/);
++  assert(!md.includes('déjà écrit'));
++  assert.equal(id('msgs').querySelector('.stream-error').textContent, m.streamError);
++});
++
++test('user Stop stays an ordinary partial abort, not an SSD error', { timeout: 5000 }, async t => {
++  const { ui, events, cur, id, closed } = await fixture(t, role + partial, true);
++  const sent = ui.send('fixture');
++  while (cur.nodes.at(-1)?.content !== 'déjà écrit') await delay(10);
++  ui.busy.abort();
++  assert.equal(await sent, false);
++  await closed;
++  const m = cur.nodes.at(-1);
++  assert.equal(m.finish, 'abort');
++  assert.equal(m.error, undefined);
++  assert.equal(m.content, 'déjà écrit');
++  assert.equal(events.body.locked, false);
++  assert.equal(id('msgs').querySelector('.stream-error'), undefined);
++  assert.equal(id('send').innerHTML, 'send');
++});
