@@ -1,0 +1,875 @@
+diff --git a/mflashkv-wincuda/src/win_cuda/host.cu b/mflashkv-wincuda/src/win_cuda/host.cu
+--- a/mflashkv-wincuda/src/win_cuda/host.cu
++++ b/mflashkv-wincuda/src/win_cuda/host.cu
+@@ -22,9 +22,11 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <deque>
++#include <limits>
+ #include <memory>
+ #include <mutex>
+ #include <string>
++#include <string_view>
+ #include <thread>
+ #include <unordered_map>
+ #include <unordered_set>
+@@ -53,16 +55,116 @@
+ std::wstring utf8_to_wide(const char* s) {
+     if (!s || !*s)
+         return {};
+-    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
++    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, nullptr, 0);
+     if (n <= 0)
+         return {};
+     std::wstring w(static_cast<size_t>(n), L'\0');
+-    MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
++    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, w.data(), n);
+     if (!w.empty() && w.back() == L'\0')
+         w.pop_back();
+     return w;
+ }
+ 
++// An explicit scratch name is one ordinary absolute drive path, not an
++// NT device/UNC path, alternate data stream, or relative working-directory file.
++bool local_scratch_name(const std::wstring& name) {
++    if (name.size() < 4 || name[1] != L':' || (name[2] != L'\\' && name[2] != L'/'))
++        return false;
++    const auto letter = name[0];
++    if (!((letter >= L'a' && letter <= L'z') || (letter >= L'A' && letter <= L'Z')))
++        return false;
++    const auto names = std::wstring_view(name);
++    std::size_t begin = 3;
++    while (begin < names.size()) {
++        auto end = names.find_first_of(L"\\/", begin);
++        if (end == std::wstring_view::npos) end = names.size();
++        const auto part = names.substr(begin, end - begin);
++        // Reject ambiguous path traversal and Win32's dot/space truncation.
++        if (part.empty() || part.back() == L'.' || part.back() == L' ' ||
++            part.find_first_of(L":\"<>|*?") != std::wstring_view::npos) return false;
++        for (const auto ch : part) if (ch < 32) return false;
++        if (end == names.size()) return true;
++        begin = end + 1;
++    }
++    return false;
++}
++
++DWORD win_error() {
++    const auto value = GetLastError();
++    return value == ERROR_SUCCESS ? ERROR_GEN_FAILURE : value;
++}
++
++// Same newly created file from CREATE_NEW to IOCP. A private event/OVERLAPPED
++// is used before associating the file with the completion port.
++struct SparseSetup {
++    HANDLE file = INVALID_HANDLE_VALUE;
++    HANDLE event = nullptr;
++    OVERLAPPED ov{};
++    bool pending = false;
++
++    std::optional<DWORD> finish_if_signaled(DWORD wait_ms, DWORD& reason) {
++        const auto wait = WaitForSingleObject(event, wait_ms);
++        if (wait != WAIT_OBJECT_0) {
++            reason = wait == WAIT_TIMEOUT ? WAIT_TIMEOUT : (wait == WAIT_FAILED ? win_error() : ERROR_GEN_FAILURE);
++            return std::nullopt;
++        }
++        DWORD ignored = 0;
++        const BOOL okay = GetOverlappedResult(file, &ov, &ignored, FALSE);
++        if (!okay) {
++            const auto code = win_error();
++            if (code == ERROR_IO_PENDING || code == ERROR_IO_INCOMPLETE) {
++                reason = code;
++                return std::nullopt;
++            }
++            pending = false;
++            return code;
++        }
++        pending = false;
++        return ERROR_SUCCESS;
++    }
++
++    DWORD mark_sparse() {
++        event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++        if (!event) return win_error();
++        ov.hEvent = event;
++        // An empty input buffer requests SetSparse=TRUE.
++        if (DeviceIoControl(file, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, nullptr, &ov))
++            return ERROR_SUCCESS; // immediate terminal success
++        const auto issued = win_error();
++        if (issued != ERROR_IO_PENDING) return issued; // not issued
++        pending = true;
++        DWORD original = WAIT_TIMEOUT;
++        if (const auto completed = finish_if_signaled(kNormalWaitMs, original)) return *completed;
++
++        // Cancel only this initialization IRP. Even ERROR_NOT_FOUND can race
++        // with completion. Neither a cancellation result nor a timeout
++        // releases the event/file/OVERLAPPED or permits IOCP association.
++        if (!CancelIoEx(file, &ov)) {
++            const auto code = win_error();
++            if (code != ERROR_NOT_FOUND)
++                std::fprintf(stderr, "MFlashKV: scratch setup cancellation failed gle=%lu; still draining\n",
++                             static_cast<unsigned long>(code));
++        }
++        DWORD still_waiting = WAIT_TIMEOUT;
++        for (unsigned attempt = 0; attempt < 2 && pending; ++attempt)
++            (void)finish_if_signaled(kCancelPollMs, still_waiting);
++        return original; // a late success does not publish this failed/expired setup
++    }
++
++    HANDLE transfer_file() {
++        assert(!pending);
++        const auto used = file;
++        file = INVALID_HANDLE_VALUE;
++        return used;
++    }
++
++    ~SparseSetup() {
++        assert(!pending);
++        if (event) CloseHandle(event);
++        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
++    }
++};
++
+ struct IoOpSlot {
+     OVERLAPPED ov{};
+     uint32_t expected_bytes = 0;
+@@ -445,88 +547,101 @@
+                                               int create_file,
+                                               int no_buffering,
+                                               uint32_t queue_depth) {
+-    if (!path_utf8 || !*path_utf8)
++    const auto fail = [](DWORD error) -> MFlashKvFile* {
++        SetLastError(error == ERROR_SUCCESS ? ERROR_GEN_FAILURE : error);
+         return nullptr;
+-    if (process_quarantine.load(std::memory_order_acquire)) return nullptr;
++    };
++    if (!path_utf8 || !*path_utf8)
++        return fail(ERROR_INVALID_PARAMETER);
++    if (process_quarantine.load(std::memory_order_acquire))
++        return fail(ERROR_BUSY);
+     std::wstring wpath = utf8_to_wide(path_utf8);
+     if (wpath.empty())
+-        return nullptr;
++        return fail(ERROR_INVALID_NAME);
+ 
++    const bool fresh = create_file != 0;
++    const auto max_pages = static_cast<uint64_t>((std::numeric_limits<LONGLONG>::max)()) / kPageBytes;
++    if (fresh && (!writable || num_blocks == 0 || num_blocks > max_pages || !local_scratch_name(wpath)))
++        return fail(ERROR_INVALID_PARAMETER);
++
++    std::unique_ptr<SparseSetup> setup(new (std::nothrow) SparseSetup());
++    if (!setup) return fail(ERROR_NOT_ENOUGH_MEMORY);
++    const auto setup_failed = [&](DWORD error) -> MFlashKvFile* {
++        if (setup->pending) {
++            quarantine_process();
++            (void)setup.release(); // Windows can still reference both handles and the OVERLAPPED
++            std::fprintf(stderr, "MFlashKV: unresolved sparse setup retained; restart the process\n");
++        } else {
++            setup.reset();
++        }
++        return fail(error); // Preserve the actual error across cleanup.
++    };
++
+     DWORD access = GENERIC_READ | (writable ? GENERIC_WRITE : 0);
+-    DWORD share = FILE_SHARE_READ | (writable ? FILE_SHARE_WRITE : 0);
+-    DWORD disp = create_file ? OPEN_ALWAYS : OPEN_EXISTING;
++    // An owned scratch never grants sharing for writes or deletes.
++    DWORD share = FILE_SHARE_READ | (!fresh && writable ? FILE_SHARE_WRITE : 0);
+     DWORD flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+-    if (no_buffering)
+-        flags |= FILE_FLAG_NO_BUFFERING;
+-
+-    HANDLE h = CreateFileW(wpath.c_str(), access, share, nullptr, disp, flags, nullptr);
+-    if (h == INVALID_HANDLE_VALUE)
+-        return nullptr;
+-    if (process_quarantine.load(std::memory_order_acquire)) {
+-        CloseHandle(h); // no IOCP submission exists on this new handle
+-        return nullptr;
+-    }
++    if (no_buffering) flags |= FILE_FLAG_NO_BUFFERING;
++    if (fresh) flags |= FILE_FLAG_OPEN_REPARSE_POINT;
++    setup->file = CreateFileW(wpath.c_str(), access, share, nullptr,
++                              fresh ? CREATE_NEW : OPEN_EXISTING, flags, nullptr);
++    if (setup->file == INVALID_HANDLE_VALUE) return setup_failed(win_error());
++    if (process_quarantine.load(std::memory_order_acquire)) return setup_failed(ERROR_BUSY);
++    if (GetFileType(setup->file) != FILE_TYPE_DISK) return setup_failed(ERROR_NOT_SUPPORTED);
+ 
+-    if (create_file && writable) {
+-        // Mark NTFS sparse so a 10-11 GB 1M-context KV backing file opens instantaneously and uses
+-        // zero disk space for uncommitted tokens, allocating 4 KiB clusters on demand as prefill writes!
+-        DWORD bytes_ret = 0;
+-        DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytes_ret, nullptr);
+-        if (num_blocks > 0) {
+-            LARGE_INTEGER target_size{};
+-            target_size.QuadPart = static_cast<LONGLONG>(num_blocks * uint64_t(kPageBytes));
+-            LARGE_INTEGER cur_size{};
+-            if (!GetFileSizeEx(h, &cur_size) || cur_size.QuadPart < target_size.QuadPart) {
+-                if (!SetFilePointerEx(h, target_size, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) {
+-                    CloseHandle(h);
+-                    return nullptr;
+-                }
+-            }
+-        }
+-    }
++    if (fresh) {
++        const auto sparse_rc = setup->mark_sparse();
++        if (sparse_rc != ERROR_SUCCESS) return setup_failed(sparse_rc);
++        BY_HANDLE_FILE_INFORMATION info{};
++        if (!GetFileInformationByHandle(setup->file, &info)) return setup_failed(win_error());
++        if ((info.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) == 0)
++            return setup_failed(ERROR_NOT_SUPPORTED); // never size a non-sparse scratch as if it were sparse
+ 
+-    LARGE_INTEGER fsize{};
+-    if (!GetFileSizeEx(h, &fsize) || fsize.QuadPart <= 0) {
+-        CloseHandle(h);
+-        return nullptr;
+-    }
+-    const uint64_t actual_blocks = static_cast<uint64_t>(fsize.QuadPart) / kPageBytes;
+-    if (actual_blocks == 0) {
+-        CloseHandle(h);
+-        return nullptr;
++        FILE_END_OF_FILE_INFO target{};
++        target.EndOfFile.QuadPart = static_cast<LONGLONG>(num_blocks * uint64_t(kPageBytes));
++        if (!SetFileInformationByHandle(setup->file, FileEndOfFileInfo, &target,
++                                        static_cast<DWORD>(sizeof(target))))
++            return setup_failed(win_error());
+     }
++    LARGE_INTEGER size{};
++    if (!GetFileSizeEx(setup->file, &size)) return setup_failed(win_error());
++    if (size.QuadPart <= 0 || size.QuadPart % kPageBytes != 0)
++        return setup_failed(ERROR_FILE_INVALID);
++    const uint64_t actual_blocks = static_cast<uint64_t>(size.QuadPart) / kPageBytes;
++    if (fresh && actual_blocks != num_blocks) return setup_failed(ERROR_FILE_INVALID);
++    if (process_quarantine.load(std::memory_order_acquire)) return setup_failed(ERROR_BUSY);
+ 
+-    auto* f = new (std::nothrow) MFlashKvFile();
+-    if (!f) {
+-        CloseHandle(h);
+-        return nullptr;
+-    }
+-    f->handle = h;
+-    f->num_blocks = (num_blocks > 0 && num_blocks < actual_blocks) ? num_blocks : actual_blocks;
+-    f->queue_depth = std::max<uint32_t>(2, std::min<uint32_t>(queue_depth ? queue_depth : 256, 2048));
+-    f->writable = writable != 0;
+-    f->no_buffering = no_buffering != 0;
++    std::unique_ptr<MFlashKvFile> file(new (std::nothrow) MFlashKvFile());
++    if (!file) return setup_failed(ERROR_NOT_ENOUGH_MEMORY);
++    file->handle = setup->transfer_file();
++    setup.reset(); // the private setup event is terminal before IOCP exists
++    file->num_blocks = (num_blocks > 0 && num_blocks < actual_blocks) ? num_blocks : actual_blocks;
++    file->queue_depth = std::max<uint32_t>(2, std::min<uint32_t>(queue_depth ? queue_depth : 256, 2048));
++    file->writable = writable != 0;
++    file->no_buffering = no_buffering != 0;
+ 
+-    // Concurrency = 0 (auto/all cores) so multiple host threads (prefill main, async writer,
+-    // and decode mailbox worker) can all dequeue IOCP completions without Windows throttling!
+-    f->iocp = CreateIoCompletionPort(h, nullptr, 0, 0);
+-    if (!f->iocp) {
+-        delete f;
+-        return nullptr;
++    // Share the completion port across this instance's data threads only.
++    file->iocp = CreateIoCompletionPort(file->handle, nullptr, 0, 0);
++    if (!file->iocp) {
++        const auto err = win_error();
++        file.reset();
++        return fail(err);
+     }
+     if (process_quarantine.load(std::memory_order_acquire)) {
+-        delete f; // no caller and no I/O on this new handle
+-        return nullptr;
++        file.reset();
++        return fail(ERROR_BUSY);
+     }
+-    f->skip_on_success = SetFileCompletionNotificationModes(
+-        h, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0;
++    file->skip_on_success = SetFileCompletionNotificationModes(
++        file->handle, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0;
+     try {
+-        f->worker = std::thread([f] { f->worker_loop(); });
++        auto* raw = file.get();
++        file->worker = std::thread([raw] { raw->worker_loop(); });
+     } catch (...) {
+-        delete f; // no caller or pending requests yet
+-        return nullptr;
++        file.reset(); // no caller or pending requests yet
++        return fail(ERROR_NOT_ENOUGH_MEMORY);
+     }
+-    return f;
++    SetLastError(ERROR_SUCCESS);
++    return file.release();
+ }
+ 
+ MFLASHKV_API void mflashkv_file_close(MFlashKvFile* file) {
+diff --git a/mflashkv-wincuda/src/win_cuda/mflashkv_c.h b/mflashkv-wincuda/src/win_cuda/mflashkv_c.h
+--- a/mflashkv-wincuda/src/win_cuda/mflashkv_c.h
++++ b/mflashkv-wincuda/src/win_cuda/mflashkv_c.h
+@@ -40,7 +40,9 @@
+     uint64_t unbuffered;
+ } MFlashKvIoProofV1;
+ 
+-// Open or create a 4 KiB-sector-aligned NVMe backing file using Win32 OVERLAPPED + NO_BUFFERING + IOCP.
++// Open an existing 4 KiB backing file, or provision a fresh local sparse file
++// exclusively when create_file is set (no overwrite/reuse). On Win32 a
++// null result leaves the failure in GetLastError. No path is deleted on error.
+ // Safe to call from host setup; all subsequent read/write_host calls perform ZERO CUDA API calls
+ // and are 100% legal inside cuLaunchHostFunc (CUDA Graph callbacks).
+ MFLASHKV_API MFlashKvFile* mflashkv_file_open(const char* path_utf8,
+diff --git a/mflashkv-wincuda/tests/fake_iocp_win32.hpp b/mflashkv-wincuda/tests/fake_iocp_win32.hpp
+--- a/mflashkv-wincuda/tests/fake_iocp_win32.hpp
++++ b/mflashkv-wincuda/tests/fake_iocp_win32.hpp
+@@ -8,6 +8,8 @@
+ #include <cstring>
+ #include <deque>
+ #include <cwchar>
++#include <string>
++#include <unordered_set>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -18,7 +20,7 @@
+ using HANDLE = void*;
+ using HMODULE = void*;
+ using LPCWSTR = const wchar_t*;
+-constexpr BOOL FALSE = 0;
++constexpr BOOL FALSE = 0, TRUE = 1;
+ inline auto INVALID_HANDLE_VALUE = reinterpret_cast<HANDLE>(-1);
+ constexpr DWORD ERROR_SUCCESS=0, ERROR_HANDLE_EOF=38, ERROR_IO_INCOMPLETE=996,
+     ERROR_IO_PENDING=997, ERROR_NOT_FOUND=1168, ERROR_ACCESS_DENIED=5,
+@@ -27,16 +29,25 @@
+     OPEN_ALWAYS=16, OPEN_EXISTING=32, FILE_FLAG_OVERLAPPED=64,
+     FILE_FLAG_RANDOM_ACCESS=128, FILE_FLAG_NO_BUFFERING=256, FSCTL_SET_SPARSE=512,
+     FILE_BEGIN=0, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS=1, FILE_SKIP_SET_EVENT_ON_HANDLE=2,
+-    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS=4, GET_MODULE_HANDLE_EX_FLAG_PIN=1;
+-struct OVERLAPPED { std::uintptr_t Internal, InternalHigh; DWORD Offset, OffsetHigh; };
++    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS=4, GET_MODULE_HANDLE_EX_FLAG_PIN=1,
++    ERROR_GEN_FAILURE=31, ERROR_NOT_ENOUGH_MEMORY=8, ERROR_INVALID_NAME=123, ERROR_INVALID_PARAMETER=87,
++    ERROR_NOT_SUPPORTED=50, ERROR_FILE_INVALID=1006, ERROR_BUSY=170, ERROR_FILE_EXISTS=80, ERROR_DISK_FULL=112,
++    ERROR_INVALID_FUNCTION=1, FILE_TYPE_DISK=1, FILE_ATTRIBUTE_SPARSE_FILE=0x200, CREATE_NEW=15,
++    FILE_FLAG_OPEN_REPARSE_POINT=0x00200000, MB_ERR_INVALID_CHARS=8, WAIT_FAILED=0xffffffffu, WAIT_OBJECT_0=0;
++struct OVERLAPPED { std::uintptr_t Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; };
+ struct OVERLAPPED_ENTRY { OVERLAPPED* lpOverlapped; DWORD dwNumberOfBytesTransferred; };
+ struct LARGE_INTEGER { LONGLONG QuadPart{}; };
++struct BY_HANDLE_FILE_INFORMATION { DWORD dwFileAttributes{}; };
++struct FILE_END_OF_FILE_INFO { LARGE_INTEGER EndOfFile; };
++enum FILE_INFO_BY_HANDLE_CLASS { FileEndOfFileInfo };
+ 
+ namespace mflashkv { inline constexpr std::uint32_t kBlockBytes=4096; }
+ namespace fixture {
+ enum class Issue { pending, inline_good, immediate_fail, inline_short };
+ enum class Poll { timeout, complete_good, complete_canceled, complete_eof, complete_short };
+ enum class Cancel { requested, not_found, denied };
++enum class Setup { good, pending, refused, no_sparse_bit };
++enum class Signal { timeout, complete_success, complete_aborted, failed_wait, premature_signal };
+ struct Scheduled { OVERLAPPED* ov; void* data; DWORD count; bool write; };
+ inline std::deque<Issue> issue;
+ inline std::deque<Poll> poll;
+@@ -48,9 +59,21 @@
+ inline unsigned opens=0, closed=0, pins=0, allocations=0, releases=0;
+ inline thread_local DWORD error=0;
+ inline bool skip=true;
+-inline int h_file, h_port;
++inline int h_file, h_port, h_event;
++inline Setup sparse_plan=Setup::good;
++inline std::deque<Signal> setup_wait;
++inline std::unordered_set<std::wstring> allocated_names;
++inline OVERLAPPED* sparse_pending=nullptr;
++inline unsigned sparse_calls=0, event_opens=0, event_closes=0, sparse_cancels=0, ports=0, resized=0;
++inline DWORD last_open_mode=0, last_share=0, last_flags=0;
++inline bool sparse_attr=false, short_size=false, deny_resize=false;
++inline LONGLONG size_bytes=512LL*4096;
+ inline void reset() {
+-    assert(active.empty() && owners.empty());
++    assert(active.empty() && owners.empty() && sparse_pending==nullptr);
++    allocated_names.clear(); setup_wait.clear();
++    sparse_plan=Setup::good; size_bytes=512LL*4096;
++    sparse_calls=event_opens=event_closes=sparse_cancels=ports=resized=last_open_mode=last_share=last_flags=0;
++    sparse_attr=short_size=deny_resize=false;
+     issue.clear(); poll.clear(); cancel.clear(); canceled.clear(); submitted.clear();
+     opens=closed=pins=allocations=releases=0; skip=true; error=0;
+ }
+@@ -70,6 +93,7 @@
+ }
+ }
+ inline DWORD GetLastError() { return fixture::error; }
++inline void SetLastError(DWORD error) { fixture::error=error; }
+ inline int MultiByteToWideChar(DWORD, DWORD, const char* s, int, wchar_t* out, int n) {
+     const auto count=static_cast<int>(std::strlen(s)+1);
+     if (out) for (int i=0;i< std::min(n,count);++i) out[i]=static_cast<unsigned char>(s[i]);
+@@ -94,14 +118,81 @@
+     ++fixture::releases; std::free(v);
+ }
+ inline BOOL GetModuleHandleExW(DWORD, LPCWSTR, HMODULE* p) { ++fixture::pins; *p=&fixture::h_file; return 1; }
+-inline HANDLE CreateFileW(const wchar_t*, DWORD,DWORD,void*,DWORD,DWORD,void*) { ++fixture::opens; return &fixture::h_file; }
+-inline BOOL DeviceIoControl(HANDLE,DWORD,void*,DWORD,void*,DWORD,DWORD*,OVERLAPPED*) { return 1; }
+-inline BOOL GetFileSizeEx(HANDLE,LARGE_INTEGER* n) { n->QuadPart=512LL*4096; return 1; }
+-inline BOOL SetFilePointerEx(HANDLE,LARGE_INTEGER,LARGE_INTEGER*,DWORD) { return 1; }
+-inline BOOL SetEndOfFile(HANDLE) { return 1; }
+-inline HANDLE CreateIoCompletionPort(HANDLE,HANDLE,std::uintptr_t,DWORD) { return &fixture::h_port; }
++inline HANDLE CreateFileW(const wchar_t* name,DWORD,DWORD share,void*,DWORD mode,DWORD flags,void*) {
++    ++fixture::opens;
++    fixture::last_open_mode=mode; fixture::last_share=share; fixture::last_flags=flags;
++    if (mode==CREATE_NEW && !fixture::allocated_names.emplace(name).second) {
++        fixture::error=ERROR_FILE_EXISTS;
++        return INVALID_HANDLE_VALUE;
++    }
++    if (mode==CREATE_NEW) {
++        fixture::size_bytes=0;
++        fixture::sparse_attr=false;
++    }
++    return &fixture::h_file;
++}
++inline DWORD GetFileType(HANDLE h) { assert(h==&fixture::h_file); return FILE_TYPE_DISK; }
++inline HANDLE CreateEventW(void*,BOOL manual,BOOL initial,const wchar_t*) {
++    assert(manual && !initial);
++    ++fixture::event_opens; return &fixture::h_event;
++}
++inline BOOL DeviceIoControl(HANDLE h,DWORD code,void*,DWORD,void*,DWORD,DWORD*,OVERLAPPED* ov) {
++    assert(h==&fixture::h_file && code==FSCTL_SET_SPARSE);
++    assert(ov && ov->hEvent==&fixture::h_event && fixture::ports==0);
++    ++fixture::sparse_calls;
++    switch (fixture::sparse_plan) {
++        case fixture::Setup::good: fixture::sparse_attr=true; return 1;
++        case fixture::Setup::no_sparse_bit: return 1;
++        case fixture::Setup::refused: fixture::error=ERROR_ACCESS_DENIED; return 0;
++        case fixture::Setup::pending:
++            fixture::sparse_pending=ov; fixture::error=ERROR_IO_PENDING;
++            ov->Internal=ERROR_IO_PENDING; return 0;
++    }
++    std::abort();
++}
++inline DWORD WaitForSingleObject(HANDLE event,DWORD wait) {
++    assert(event==&fixture::h_event && fixture::sparse_pending && wait!=0);
++    auto step=fixture::Signal::timeout;
++    if (!fixture::setup_wait.empty()) { step=fixture::setup_wait.front(); fixture::setup_wait.pop_front(); }
++    if (step==fixture::Signal::timeout) return WAIT_TIMEOUT;
++    if (step==fixture::Signal::failed_wait) {
++        fixture::error=ERROR_INVALID_FUNCTION;
++        return WAIT_FAILED;
++    }
++    if (step==fixture::Signal::premature_signal) return WAIT_OBJECT_0;
++    const DWORD status=step==fixture::Signal::complete_success ? ERROR_SUCCESS : ERROR_OPERATION_ABORTED;
++    fixture::sparse_pending->Internal=status;
++    fixture::sparse_pending->InternalHigh=0;
++    fixture::sparse_pending=nullptr;
++    if (status==ERROR_SUCCESS) fixture::sparse_attr=true;
++    return WAIT_OBJECT_0;
++}
++inline BOOL GetFileInformationByHandle(HANDLE h,BY_HANDLE_FILE_INFORMATION* f) {
++    assert(h==&fixture::h_file && !fixture::sparse_pending);
++    f->dwFileAttributes=fixture::sparse_attr ? FILE_ATTRIBUTE_SPARSE_FILE : 0;
++    return 1;
++}
++inline BOOL SetFileInformationByHandle(HANDLE h,FILE_INFO_BY_HANDLE_CLASS which,void* info,DWORD bytes) {
++    assert(h==&fixture::h_file && which==FileEndOfFileInfo && bytes==sizeof(FILE_END_OF_FILE_INFO));
++    assert(fixture::sparse_attr && fixture::sparse_pending==nullptr && fixture::ports==0);
++    ++fixture::resized;
++    if (fixture::deny_resize) { fixture::error=ERROR_DISK_FULL; return 0; }
++    fixture::size_bytes=static_cast<FILE_END_OF_FILE_INFO*>(info)->EndOfFile.QuadPart;
++    if (fixture::short_size) fixture::size_bytes-=4096;
++    return 1;
++}
++inline BOOL GetFileSizeEx(HANDLE,LARGE_INTEGER* n) { n->QuadPart=fixture::size_bytes; return 1; }
++inline HANDLE CreateIoCompletionPort(HANDLE,HANDLE,std::uintptr_t,DWORD) {
++    assert(!fixture::sparse_pending);
++    ++fixture::ports; return &fixture::h_port;
++}
+ inline BOOL SetFileCompletionNotificationModes(HANDLE,std::uint8_t) { return fixture::skip; }
+-inline BOOL CloseHandle(HANDLE) { assert(fixture::active.empty()); ++fixture::closed; return 1; }
++inline BOOL CloseHandle(HANDLE h) {
++    assert(fixture::active.empty() && fixture::sparse_pending==nullptr);
++    if (h==&fixture::h_event) ++fixture::event_closes; else ++fixture::closed;
++    fixture::error=ERROR_SUCCESS; // ensure wrappers explicitly restore the original failure
++    return 1;
++}
+ inline BOOL ReadFile(HANDLE,void* data,DWORD n,DWORD*,OVERLAPPED* ov) { return fixture::submit(ov,data,n,false); }
+ inline BOOL WriteFile(HANDLE,const void* data,DWORD n,DWORD*,OVERLAPPED* ov) { return fixture::submit(ov,const_cast<void*>(data),n,true); }
+ inline BOOL GetOverlappedResult(HANDLE,OVERLAPPED* ov,DWORD* actual,BOOL) {
+@@ -110,6 +201,14 @@
+     return fixture::error==0;
+ }
+ inline BOOL CancelIoEx(HANDLE,OVERLAPPED* ov) {
++    if (fixture::sparse_pending==ov && ov!=nullptr) {
++        ++fixture::sparse_cancels;
++        auto plan=fixture::Cancel::requested;
++        if (!fixture::cancel.empty()) { plan=fixture::cancel.front(); fixture::cancel.pop_front(); }
++        if (plan==fixture::Cancel::requested) return 1;
++        fixture::error=plan==fixture::Cancel::not_found ? ERROR_NOT_FOUND : ERROR_ACCESS_DENIED;
++        return 0;
++    }
+     const auto found = std::find_if(fixture::active.begin(),fixture::active.end(),
+                                     [&](const auto& p){return p.ov==ov;});
+     assert(found!=fixture::active.end()); // no other batch or terminal slot may be canceled
+diff --git a/mflashkv-wincuda/tests/run_iocp_host_fixture.py b/mflashkv-wincuda/tests/run_iocp_host_fixture.py
+--- a/mflashkv-wincuda/tests/run_iocp_host_fixture.py
++++ b/mflashkv-wincuda/tests/run_iocp_host_fixture.py
+@@ -18,16 +18,16 @@
+     host = host.replace(old, new)
+ with tempfile.TemporaryDirectory(prefix="mflashkv-iocp-host-fixture-") as p:
+     work = pathlib.Path(p)
+-    fixture = (here / "iocp_host_fixture.cpp").read_text(encoding="utf-8")
+-    anchor = '#include "fixture_host.inc"'
+-    if fixture.count(anchor) != 1:
+-        raise SystemExit("unrecognised host fixture anchor")
+-    # Keep one translation unit, just as the real .cu: do not present the
+-    # DLL's private implementation (anonymous types) to GCC as a public header.
+-    unit = work / "fixture.cpp"
+-    unit.write_text(fixture.replace(anchor, host), encoding="utf-8")
+-    use = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread", "-O2",
+-           "-I", str(src), "-I", str(here)]
+-    binary = work / "iocp-host-check"
+-    subprocess.run(use + [str(unit), "-o", str(binary)], check=True)
+-    subprocess.run([str(binary)], check=True)
++    for test in ("iocp_host_fixture.cpp", "sparse_init_fixture.cpp"):
++        fixture = (here / test).read_text(encoding="utf-8")
++        anchor = '#include "fixture_host.inc"'
++        if fixture.count(anchor) != 1:
++            raise SystemExit("unrecognised host fixture anchor")
++        # Single translation unit, the same linkage arrangement as host.cu.
++        unit = work / "fixture.cpp"
++        unit.write_text(fixture.replace(anchor, host), encoding="utf-8")
++        use = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread", "-O2",
++               "-I", str(src), "-I", str(here)]
++        binary = work / test.removesuffix(".cpp")
++        subprocess.run(use + [str(unit), "-o", str(binary)], check=True)
++        subprocess.run([str(binary)], check=True)
+diff --git a/mflashkv-wincuda/tests/sparse_init_fixture.cpp b/mflashkv-wincuda/tests/sparse_init_fixture.cpp
+new file mode 100644
+--- /dev/null
++++ b/mflashkv-wincuda/tests/sparse_init_fixture.cpp
+@@ -0,0 +1,115 @@
++// Real patched host C ABI with scripted Windows setup calls.
++// Uses no actual filesystem, volume, Win32 driver, CUDA, or model.
++#include "fixture_host.inc"
++#include <limits>
++
++using namespace fixture;
++constexpr auto kPath = R"(D:\fastly\owned-scratch.bin)";
++
++static MFlashKvFile* create(const char* path = kPath, std::uint64_t pages = 64, int writable = 1) {
++    return mflashkv_file_open(path, pages, writable, 1, 1, 8);
++}
++
++static void fresh_sparse_and_no_reuse_of_existing() {
++    reset();
++    auto* f = create();
++    assert(f && f->num_blocks == 64 && GetLastError() == ERROR_SUCCESS);
++    assert(last_open_mode == CREATE_NEW && last_share == FILE_SHARE_READ);
++    assert((last_flags & (FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OPEN_REPARSE_POINT)) ==
++                         (FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OPEN_REPARSE_POINT));
++    assert(sparse_calls == 1 && sparse_attr && resized == 1 && size_bytes == 64LL * 4096);
++    assert(ports == 1 && event_opens == 1 && event_closes == 1 && closed == 0);
++    mflashkv_file_close(f);
++    assert(closed == 2 && allocated_names.size() == 1);
++    assert(!create() && GetLastError() == ERROR_FILE_EXISTS);
++    assert(opens == 2 && resized == 1 && ports == 1 && sparse_calls == 1);
++}
++
++static void pending_then_real_success_before_port() {
++    reset();
++    sparse_plan = Setup::pending;
++    setup_wait = {Signal::complete_success};
++    auto* f = create();
++    assert(f && sparse_pending == nullptr && sparse_attr && resized == 1);
++    assert(sparse_cancels == 0 && ports == 1 && event_closes == 1);
++    mflashkv_file_close(f);
++    assert(closed == 2);
++}
++
++static void reject_ambiguous_path_and_invalid_size_without_opening() {
++    reset();
++    for (auto name : {R"(relative.bin)", R"(D:local.bin)", R"(D:\cache\..\owned.bin)", R"(D:\cache\file:alt)",
++                      R"(\\.\D:\owned.bin)", R"(D:\owned.bin.)", R"(D:\cache\\owned.bin)"}) {
++        assert(!create(name) && GetLastError() == ERROR_INVALID_PARAMETER);
++    }
++    assert(!create(kPath,0) && GetLastError() == ERROR_INVALID_PARAMETER);
++    assert(!create(kPath,(std::numeric_limits<std::uint64_t>::max)()) && GetLastError() == ERROR_INVALID_PARAMETER);
++    assert(!create(kPath,64,0) && GetLastError() == ERROR_INVALID_PARAMETER);
++    assert(opens == 0 && sparse_calls == 0 && resized == 0 && allocated_names.empty());
++}
++
++static void real_refusal_or_missing_sparse_attribute_never_sizes() {
++    for (auto mode : {Setup::refused,Setup::no_sparse_bit}) {
++        reset();
++        sparse_plan = mode;
++        assert(!create());
++        assert(GetLastError() == (mode == Setup::refused ? ERROR_ACCESS_DENIED : ERROR_NOT_SUPPORTED));
++        assert(opens == 1 && sparse_calls == 1 && resized == 0 && ports == 0);
++        // Only the path actually created remains, untouched by potential cleanup.
++        assert(event_closes == 1 && closed == 1 && allocated_names.size() == 1);
++    }
++}
++
++static void failed_or_incorrect_size_is_not_published() {
++    for (const bool reject_write : {true,false}) {
++        reset();
++        deny_resize = reject_write;
++        short_size = !reject_write;
++        assert(!create() && GetLastError() == (reject_write ? ERROR_DISK_FULL : ERROR_FILE_INVALID));
++        assert(sparse_calls == 1 && resized == 1 && ports == 0 && event_closes == 1 && closed == 1);
++    }
++}
++
++static void not_found_plus_late_success_does_not_publish() {
++    reset();
++    sparse_plan = Setup::pending;
++    cancel = {Cancel::not_found};
++    setup_wait = {Signal::timeout, Signal::complete_success};
++    assert(!create() && GetLastError() == WAIT_TIMEOUT);
++    assert(sparse_pending == nullptr && sparse_attr && sparse_cancels == 1);
++    assert(resized == 0 && ports == 0 && closed == 1 && event_closes == 1 && pins == 0);
++}
++
++static void failed_wait_preserves_cause_and_still_drains() {
++    reset();
++    sparse_plan = Setup::pending;
++    setup_wait = {Signal::failed_wait, Signal::complete_aborted};
++    assert(!create() && GetLastError() == ERROR_INVALID_FUNCTION);
++    assert(sparse_cancels == 1 && sparse_pending == nullptr && closed == 1 && event_closes == 1);
++    assert(resized == 0 && ports == 0);
++}
++
++static void repeated_timeout_and_failed_cancel_keep_setup_owner() {
++    reset();
++    sparse_plan = Setup::pending;
++    cancel = {Cancel::denied};
++    assert(!create() && GetLastError() == WAIT_TIMEOUT);
++    assert(sparse_cancels == 1 && sparse_pending != nullptr && pins == 1);
++    assert(closed == 0 && event_closes == 0 && resized == 0 && ports == 0);
++    assert(sparse_pending->hEvent == &h_event && sparse_pending->Internal == ERROR_IO_PENDING);
++    assert(!create(R"(D:\fastly\other-scratch.bin)") && GetLastError() == ERROR_BUSY && opens == 1);
++    // This fixture deliberately reaches the process-lifetime quarantine.
++    // Cleanup would hide whether the actual setup keeps its OVERLAPPED alive.
++}
++
++int main() {
++    fresh_sparse_and_no_reuse_of_existing();
++    pending_then_real_success_before_port();
++    reject_ambiguous_path_and_invalid_size_without_opening();
++    real_refusal_or_missing_sparse_attribute_never_sizes();
++    failed_or_incorrect_size_is_not_published();
++    not_found_plus_late_success_does_not_publish();
++    failed_wait_preserves_cause_and_still_drains();
++    repeated_timeout_and_failed_cancel_keep_setup_owner();
++    std::printf("Actual sparse-create C ABI with scripted Win32: 8/8 PASS (not Windows I/O)\n");
++}
+diff --git a/src/gpu_model.rs b/src/gpu_model.rs
+--- a/src/gpu_model.rs
++++ b/src/gpu_model.rs
+@@ -1507,7 +1507,7 @@
+                 self.gpu.memset(r)?;
+             }
+         }
+-        if let Some(mf) = &self.mflashkv { mf.reset(); }
++        if let Some(mf) = &self.mflashkv { mf.reset()?; }
+         self.pos = 0;
+         self.rope_offset = 0;
+         self.ple_prev = [-1, -1];
+@@ -2507,7 +2507,7 @@
+             }
+         }
+         self.pos = start + keep;
+-        if let Some(mf) = &self.mflashkv { mf.truncate_after(self.pos); }
++        if let Some(mf) = &self.mflashkv { mf.truncate_after(self.pos)?; }
+         if let Some(n) = self.next.as_mut() { n.rollback(start, keep)?; }
+         Ok(())
+     }
+@@ -2547,7 +2547,7 @@
+             }
+         }
+         self.pos = self.saved_pos;
+-        if let Some(mf) = &self.mflashkv { mf.truncate_after(self.pos); }
++        if let Some(mf) = &self.mflashkv { mf.truncate_after(self.pos)?; }
+         if let Some(pr) = &self.ple_ring { let (r, sr) = &pr[self.cur]; g.dtod(sr, 0, r, 0, r.len())?; }
+         if let Some(q) = &self.qsa { let (r, sr) = (&q.ring[self.cur], &q.saved[self.cur]); g.dtod(sr, 0, r, 0, r.len())?; }
+         if let Some(rt) = &self.loop_rt {
+@@ -4478,6 +4478,19 @@
+         Ok(())
+     }
+ 
++    /// A successful reply must not hide a failure in a queued MFlashKV write.
++    pub fn mflashkv_finish_request(&self) -> anyhow::Result<()> {
++        let mut part = Some(self);
++        while let Some(p) = part {
++            if let Some(mf) = &p.mflashkv {
++                p.gpu.sync()?;
++                mf.ssd.drain_writes()?;
++            }
++            part = p.next.as_deref();
++        }
++        Ok(())
++    }
++
+     /// Experimental phase fence; synchronous and not part of the production perf path.
+     pub fn mflashkv_io_proof_snapshot(&self) -> Option<crate::mflashkv::IoSnapshot> {
+         if self.next.is_some() { return None; } // no partial multi-device proof
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -5330,7 +5330,7 @@
+                 }
+                 let mut last_stream_activity = Instant::now();
+                 let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget)));
+-                decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
++                let decoded = decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
+                     s.stats.lock().unwrap().live_tokens += 1;
+                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
+                     k += 1;
+@@ -5352,7 +5352,9 @@
+                         }
+                     }
+                     Ok(hold.stopped)
+-                })
++                })?;
++                if let Runner::Gpu(g) = r { g.mflashkv_finish_request()?; }
++                Ok(decoded)
+             })();
+             let draft_counts = match r { Runner::Gpu(g) => Some(g.drafts), _ => None };
+             term::server_quality(hits(r), draft_counts);
+@@ -5406,6 +5408,14 @@
+                     // A request that failed before its prefill ended measured no prefill speed (t1 is still t0).
+                     if !prefilled { last.prefill_ms = 0.0; }
+                     if prefilled || !gone { log(&last, &experts, &drafts); }
++                    if req.stream && !gone && !anth
++                        && err.downcast_ref::<rusting_strata::mflashkv::MFlashKvDrainError>().is_some() {
++                        let report = json!({"error": {
++                            "type": "mflashkv_io_error",
++                            "message": "MFlashKV scratch write failed; start a new process with a fresh scratch path"
++                        }});
++                        let _ = write!(w, "data: {report}\n\n");
++                    }
+                     if !req.stream && !gone {
+                         say!("request {i}: {err:#}");
+                         let sent = send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
+diff --git a/src/mflashkv.rs b/src/mflashkv.rs
+--- a/src/mflashkv.rs
++++ b/src/mflashkv.rs
+@@ -51,19 +51,32 @@
+     want.clamp(1024.min(total_blks), total_blks)
+ }
+ 
++fn explicit_backing_path() -> Option<PathBuf> {
++    std::env::var_os("STRATA_MFLASHKV_PATH").filter(|p| !p.is_empty()).map(PathBuf::from)
++}
++
++fn default_backing_directory() -> PathBuf {
++    std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty())
++        .map(|p| PathBuf::from(p).join("rusting_strata")).unwrap_or_else(std::env::temp_dir)
++}
++
+ pub fn backing_path() -> PathBuf {
+-    if let Ok(p) = std::env::var("STRATA_MFLASHKV_PATH") {
+-        if !p.is_empty() {
+-            return PathBuf::from(p);
+-        }
+-    }
+-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+-        let dir = PathBuf::from(local).join("rusting_strata");
+-        let _ = std::fs::create_dir_all(&dir);
+-        return dir.join("mflashkv_cache.bin");
++    if let Some(path) = explicit_backing_path() { return path; }
++    static NEXT: AtomicU64 = AtomicU64::new(0);
++    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
++    let ordinal = NEXT.fetch_add(1, Ordering::Relaxed);
++    // Name disambiguation is advisory; CREATE_NEW independently enforces exclusivity.
++    default_backing_directory().join(format!("mflashkv-{}-{stamp}-{ordinal}.bin", std::process::id()))
++}
++
++#[derive(Debug)]
++pub struct MFlashKvDrainError(pub i32);
++impl std::fmt::Display for MFlashKvDrainError {
++    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(out, "MFlashKV backing I/O did not complete successfully (rc={})", self.0)
+     }
+-    std::env::temp_dir().join("mflashkv_cache.bin")
+ }
++impl std::error::Error for MFlashKvDrainError {}
+ 
+ // ---------------- Dynamic FFI to mflashkv_wincuda.dll ----------------
+ 
+@@ -211,22 +224,26 @@
+ impl SsdStore {
+     pub fn open(path: &Path, total_pages: u64, queue_depth: u32) -> anyhow::Result<Self> {
+         let api = load_dll()?;
+-        if let Some(parent) = path.parent() {
+-            if !parent.as_os_str().is_empty() {
+-                let _ = std::fs::create_dir_all(parent);
+-            }
++        anyhow::ensure!(path.is_absolute(), "MFlashKV scratch path must be absolute");
++        let parent = path.parent().context("missing MFlashKV scratch directory")?;
++        if !parent.is_dir() {
++            anyhow::ensure!(explicit_backing_path().is_none() && parent == default_backing_directory().as_path(),
++                            "explicit MFlashKV scratch directory must already exist");
++            std::fs::create_dir_all(parent).context("could not create default MFlashKV scratch directory")?;
+         }
+-        let cpath = CString::new(path.to_string_lossy().as_bytes())
+-            .context("invalid MFlashKV backing file path")?;
++        let cpath = CString::new(path.to_str().context("MFlashKV scratch path must be Unicode")?)
++            .context("invalid MFlashKV scratch path")?;
+         let no_buf = std::env::var("STRATA_MFLASHKV_BUFFERED").is_err() as i32;
+         let handle = unsafe { (api.open)(cpath.as_ptr(), total_pages, 1, 1, no_buf, queue_depth) };
+-        anyhow::ensure!(
+-            !handle.is_null(),
+-            "MFlashKV failed to open NVMe backing file {} ({} pages = {:.2} GiB)",
+-            path.display(),
+-            total_pages,
+-            (total_pages as f64 * PAGE_BYTES as f64) / (1024.0 * 1024.0 * 1024.0)
+-        );
++        if handle.is_null() {
++            #[cfg(windows)]
++            {
++                let error = std::io::Error::last_os_error();
++                return Err(error).context("MFlashKV could not provision exclusive sparse scratch; use a fresh path");
++            }
++            #[cfg(not(windows))]
++            anyhow::bail!("MFlashKV could not provision exclusive sparse scratch");
++        }
+         Ok(Self {
+             api,
+             handle,
+@@ -265,8 +282,10 @@
+         self.proof_return(unsafe { (self.api.write_blocks_async)(self.handle, page_ids.as_ptr(), src, page_ids.len() as u32) })
+     }
+ 
+-    pub fn drain_writes(&self) {
+-        let _ = self.proof_return(unsafe { (self.api.drain_writes)(self.handle) });
++    pub fn drain_writes(&self) -> anyhow::Result<()> {
++        let rc = self.proof_return(unsafe { (self.api.drain_writes)(self.handle) });
++        if rc != 0 { return Err(MFlashKvDrainError(rc).into()); }
++        Ok(())
+     }
+ 
+     fn proof_return(&self, rc: i32) -> i32 {
+@@ -859,7 +878,8 @@
+                 "MFlashKV: QSA block size K={k_blk_bytes} B + V={v_blk_bytes} B exceeds 2x4KiB; use --kv q4, q8, q2, turbo4 or f16"
+             );
+         };
+-        let total_pages = (attn_layers.len() as u64) * (n_logical as u64) * pages_per_blk;
++        let total_pages = (attn_layers.len() as u64).checked_mul(n_logical as u64)
++            .and_then(|n| n.checked_mul(pages_per_blk)).context("MFlashKV scratch page count overflow")?;
+         let path = backing_path();
+         let ssd = Arc::new(SsdStore::open(&path, total_pages, 256)?);
+ 
+@@ -937,18 +957,20 @@
+         Some(ptr)
+     }
+ 
+-    pub fn reset(&self) {
+-        self.ssd.drain_writes();
++    pub fn reset(&self) -> anyhow::Result<()> {
++        self.ssd.drain_writes()?;
+         for l in &self.layers {
+             l.lock().unwrap().reset();
+         }
++        Ok(())
+     }
+ 
+-    pub fn truncate_after(&self, keep_pos: usize) {
+-        self.ssd.drain_writes();
++    pub fn truncate_after(&self, keep_pos: usize) -> anyhow::Result<()> {
++        self.ssd.drain_writes()?;
+         for l in &self.layers {
+             l.lock().unwrap().truncate_after(keep_pos);
+         }
++        Ok(())
+     }
+ 
+     pub fn summary_stats(&self) -> (u64, u64, u64, u64, MFlashKvStats) {
