@@ -1,0 +1,1053 @@
+diff --git a/mflashkv-wincuda/src/win_cuda/host.cu b/mflashkv-wincuda/src/win_cuda/host.cu
+--- a/mflashkv-wincuda/src/win_cuda/host.cu
++++ b/mflashkv-wincuda/src/win_cuda/host.cu
+@@ -7,12 +7,14 @@
+ #include "mflashkv_c.h"
+ #include "io_proof.hpp"
+ #include "planning_scratch.hpp"
++#include "iocp_lifetime.hpp"
+ #include "mflashkv/win_cuda.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cassert>
+ #include <cerrno>
+ #include <chrono>
+ #include <condition_variable>
+@@ -33,7 +35,21 @@
+ using Clock = std::chrono::steady_clock;
+ constexpr uint32_t kPageBytes = mflashkv::kBlockBytes; // 4096
+ constexpr uint32_t kMaxCoalesceBlocks = 32;            // 128 KiB max coalesced NVMe transfer
++constexpr DWORD kNormalWaitMs = 30000;
++constexpr DWORD kCancelPollMs = 1500;
++std::atomic<bool> process_quarantine{false};
+ 
++void quarantine_process() {
++    // Prevent any later open, including after unloading/reloading this DLL.
++    if (!process_quarantine.exchange(true, std::memory_order_acq_rel)) {
++        HMODULE module = nullptr;
++        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                               reinterpret_cast<LPCWSTR>(&process_quarantine), &module)) {
++            std::fprintf(stderr, "MFlashKV: cannot pin quarantined module; do not unload, restart required\n");
++        }
++    }
++}
++
+ std::wstring utf8_to_wide(const char* s) {
+     if (!s || !*s)
+         return {};
+@@ -50,9 +66,8 @@
+ struct IoOpSlot {
+     OVERLAPPED ov{};
+     uint32_t expected_bytes = 0;
+-    uint32_t first_req = 0;
+-    uint32_t num_blocks = 0;
+ };
++static_assert(offsetof(IoOpSlot, ov) == 0, "OVERLAPPED must anchor its slot");
+ 
+ struct AsyncWriteJob {
+     std::vector<uint64_t> block_ids;
+@@ -107,21 +122,23 @@
+     const bool proof_enabled = mflashkv::proof::valid_nonce(std::getenv("STRATA_MFLASHKV_PROOF_NONCE"));
+     mflashkv::proof::CompletionMeter exact_io; // protected by io_mu
+ 
+-    void note_completion(bool is_write, IoOpSlot& slot) {
+-        if (!proof_enabled) return;
+-        DWORD actual = 0;
+-        // A successful dequeue of a batch does not mean each IRP succeeded.
+-        const BOOL okay = GetOverlappedResult(handle, &slot.ov, &actual, FALSE);
+-        if (!okay && !is_write && GetLastError() == ERROR_HANDLE_EOF) {
+-            exact_io.eof();
+-            return;
+-        }
+-        exact_io.observe(is_write, okay != FALSE, slot.expected_bytes, actual);
+-    }
+-
+     // Synchronizes overlapping reads/writes on the Win32 handle + IOCP.
+     std::mutex io_mu;
++    mflashkv::lifetime::Batch lifetime;
++    bool batch_is_write = false;
++    std::atomic<int> fault{0};
+ 
++    int failure() const {
++        const auto local = fault.load(std::memory_order_acquire);
++        if (local != 0) return local;
++        return process_quarantine.load(std::memory_order_acquire) ? -EIO : 0;
++    }
++
++    void mark_fault(int rc) {
++        int healthy = 0;
++        fault.compare_exchange_strong(healthy, rc, std::memory_order_acq_rel);
++    }
++
+     // Background async write worker (keeps decode path completely non-blocking on KV flushes).
+     std::mutex async_mu;
+     std::condition_variable async_cv;
+@@ -151,37 +168,98 @@
+         return dma_bounce;
+     }
+ 
++    enum class Completion { full, failed, unresolved };
++
++    Completion inspect_locked(IoOpSlot& slot, const DWORD* packet_bytes) {
++        DWORD actual = 0;
++        const BOOL okay = GetOverlappedResult(handle, &slot.ov, &actual, FALSE);
++        const DWORD status = okay ? ERROR_SUCCESS : GetLastError();
++        // A nonterminal/stale status is not a release. Keep this slot owned,
++        // even if the IOCP packet and the driver's OVERLAPPED disagree.
++        if (status == ERROR_IO_PENDING || status == ERROR_IO_INCOMPLETE) {
++            if (proof_enabled) exact_io.abandon();
++            return Completion::unresolved;
++        }
++        const bool same = !packet_bytes || *packet_bytes == actual;
++        if (proof_enabled) {
++            if (!okay && !batch_is_write && status == ERROR_HANDLE_EOF)
++                exact_io.eof();
++            else
++                exact_io.observe(batch_is_write, okay != FALSE && same, slot.expected_bytes, actual);
++        }
++        return okay && same && actual == slot.expected_bytes ? Completion::full : Completion::failed;
++    }
++
++    int poll_locked(DWORD wait_ms, std::vector<uint32_t>* reusable) {
++        ULONG removed = 0;
++        if (!GetQueuedCompletionStatusEx(iocp, entries.data(),
++                static_cast<ULONG>(entries.size()), &removed, wait_ms, FALSE)) {
++            const DWORD gle = GetLastError();
++            return gle == WAIT_TIMEOUT ? -ETIMEDOUT : -EIO;
++        }
++        if (removed == 0 || removed > entries.size()) return -EIO;
++        const auto base = reinterpret_cast<std::uintptr_t>(slots.data());
++        int error = 0;
++        for (ULONG k = 0; k < removed; ++k) {
++            const auto sid = mflashkv::lifetime::slot_index(
++                reinterpret_cast<std::uintptr_t>(entries[k].lpOverlapped), base, slots.size(), sizeof(IoOpSlot));
++            if (!sid || !lifetime.owned(*sid)) {
++                error = -EIO;
++                continue;
++            }
++            const auto outcome = inspect_locked(slots[*sid], &entries[k].dwNumberOfBytesTransferred);
++            if (outcome != Completion::full) error = -EIO;
++            if (outcome == Completion::unresolved) continue;
++            if (!lifetime.terminal(*sid)) { error = -EIO; continue; }
++            if (reusable) reusable->push_back(static_cast<uint32_t>(*sid));
++        }
++        return error;
++    }
++
++    // io_mu is held. Never take a cancellation return code as a terminal
++    // notification. The IOCP and all submitted buffers remain owned here.
++    void retire_locked(int reason) {
++        mark_fault(reason);
++        if (proof_enabled) exact_io.abandon();
++        std::optional<Clock::time_point> deadline;
++        const auto report = lifetime.retire(
++            [&](std::size_t sid) {
++                if (CancelIoEx(handle, &slots[sid].ov)) return mflashkv::lifetime::Cancel::requested;
++                return GetLastError() == ERROR_NOT_FOUND ? mflashkv::lifetime::Cancel::not_found
++                                                         : mflashkv::lifetime::Cancel::failed;
++            },
++            [&] {
++                if (!deadline)
++                    deadline = Clock::now() + std::chrono::milliseconds(2 * kCancelPollMs);
++                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - Clock::now()).count();
++                if (left > 0) {
++                    const auto wait_ms = static_cast<DWORD>(std::min<int64_t>(kCancelPollMs, left));
++                    (void)poll_locked(wait_ms, nullptr);
++                }
++            });
++        if (report.remaining != 0) quarantine_process();
++        std::fprintf(stderr, "MFlashKV IOCP retired rc=%d cancel=%zu raced=%zu failed=%zu pending=%zu\n",
++                     reason, report.requested, report.raced, report.failed, report.remaining);
++    }
++
+     int run_overlapped_locked(bool is_write,
+                               const uint64_t* block_ids,
+                               uint8_t* caller_buf,
+                               uint32_t count) {
+-        if (count == 0)
+-            return 0;
+-        if (proof_enabled && exact_io.data.unsettled != 0)
+-            return -EIO; // Never reuse diagnostic slots after uncertain dequeue.
++        if (const auto failed = failure()) return failed;
++        if (count == 0) return 0;
+         if (is_write && !writable) {
+             if (proof_enabled) exact_io.fail();
+             return -EACCES;
+         }
+ 
+-        const size_t total_bytes = size_t(count) * kPageBytes;
+-        uint8_t* aligned_buf = ensure_bounce(total_bytes);
+-        if (!aligned_buf) {
+-            if (proof_enabled) exact_io.fail();
+-            return -ENOMEM;
+-        }
+-        if (is_write)
+-            std::memcpy(aligned_buf, caller_buf, total_bytes);
+-
+         const auto t0 = Clock::now();
+         const uint32_t max_inflight = std::max<uint32_t>(1, std::min<uint32_t>(queue_depth, 1024));
+-        if (slots.size() < max_inflight)
+-            slots.resize(max_inflight);
+-        if (entries.size() < 64)
+-            entries.resize(64);
+-
+-        // Under io_mu. No ordering or byte-offset changes; large one-off
+-        // batches retain their original per-call allocation behavior.
++        // Prepare the ledger before reallocating memory used by kernel I/O.
++        if (!lifetime.prepare(max_inflight)) {
++            retire_locked(-EIO);
++            return -EIO;
++        }
+         std::vector<mflashkv::planning::IoRun> transient_runs;
+         auto& runs = run_scratch.for_batch(count, transient_runs);
+         if (!mflashkv::planning::coalesce(block_ids, count, num_blocks, kMaxCoalesceBlocks, runs)) {
+@@ -190,59 +268,36 @@
+             return -ERANGE;
+         }
+ 
+-        uint32_t next_run = 0;
+-        uint32_t inflight = 0;
++        const size_t total_bytes = size_t(count) * kPageBytes;
++        uint8_t* aligned_buf = ensure_bounce(total_bytes);
++        if (!aligned_buf) {
++            if (proof_enabled) exact_io.fail();
++            return -ENOMEM;
++        }
++        if (is_write) std::memcpy(aligned_buf, caller_buf, total_bytes);
++        if (slots.size() < max_inflight) slots.resize(max_inflight);
++        if (entries.size() < 64) entries.resize(64);
++
+         std::vector<uint32_t> transient_slots;
+         auto& free_slots = slot_scratch.for_batch(max_inflight, transient_slots);
+-        for (uint32_t s = 0; s < max_inflight; ++s)
+-            free_slots.push_back(max_inflight - 1 - s);
++        for (uint32_t s = 0; s < max_inflight; ++s) free_slots.push_back(max_inflight - 1 - s);
+ 
+-        int first_err = 0;
++        batch_is_write = is_write;
++        uint32_t next_run = 0;
+         uint64_t syscalls = 0;
+-
+-        auto reap = [&](uint32_t min_reap) -> int {
+-            uint32_t reaped = 0;
+-            while (reaped < min_reap && inflight > 0) {
+-                ULONG removed = 0;
+-                BOOL ok = GetQueuedCompletionStatusEx(
+-                    iocp, entries.data(), static_cast<ULONG>(entries.size()), &removed, 30000, FALSE);
+-                if (!ok) {
+-                    DWORD gle = GetLastError();
+-                    std::fprintf(stderr, "MFlashKV IOCP GetQueuedCompletionStatusEx failed: gle=%lu inflight=%u\n",
+-                                 static_cast<unsigned long>(gle), inflight);
+-                    // The pinned implementation may leave outstanding IRPs here.
+-                    // Keep the entire witness session invalid until reopen.
+-                    if (proof_enabled) exact_io.abandon();
+-                    errors.fetch_add(1, std::memory_order_relaxed);
+-                    return -EIO;
+-                }
+-                for (ULONG k = 0; k < removed; ++k) {
+-                    IoOpSlot* psl = reinterpret_cast<IoOpSlot*>(entries[k].lpOverlapped);
+-                    uint32_t sid = static_cast<uint32_t>(psl - slots.data());
+-                    IoOpSlot& sl = slots[sid];
+-                    note_completion(is_write, sl);
+-                    DWORD xfer = entries[k].dwNumberOfBytesTransferred;
+-                    if (xfer != sl.expected_bytes) {
+-                        if (!is_write && xfer < sl.expected_bytes) {
+-                            std::memset(aligned_buf + size_t(sl.first_req) * kPageBytes + xfer,
+-                                        0, sl.expected_bytes - xfer);
+-                        } else if (first_err == 0) {
+-                            first_err = -EIO;
+-                            errors.fetch_add(1, std::memory_order_relaxed);
+-                        }
+-                    }
+-                    free_slots.push_back(sid);
+-                    --inflight;
+-                    ++reaped;
+-                }
+-            }
+-            return 0;
+-        };
+-
+-        while (next_run < runs.size() || inflight > 0) {
++        int first_err = 0;
++        while (next_run < runs.size() || lifetime.remaining() != 0) {
+             while (next_run < runs.size() && !free_slots.empty()) {
+-                uint32_t sid = free_slots.back();
++                if (const auto failed = failure()) {
++                    first_err = failed;
++                    break;
++                }
++                const uint32_t sid = free_slots.back();
+                 free_slots.pop_back();
++                if (!lifetime.issue(sid)) {
++                    first_err = -EIO;
++                    break;
++                }
+                 const auto& r = runs[next_run++];
+                 IoOpSlot& sl = slots[sid];
+                 std::memset(&sl.ov, 0, sizeof(sl.ov));
+@@ -250,59 +305,49 @@
+                 sl.ov.Offset = static_cast<DWORD>(byte_off & 0xFFFFFFFFULL);
+                 sl.ov.OffsetHigh = static_cast<DWORD>(byte_off >> 32);
+                 sl.expected_bytes = r.len * kPageBytes;
+-                sl.first_req = r.first_idx;
+-                sl.num_blocks = r.len;
+-
+                 uint8_t* ptr = aligned_buf + size_t(r.first_idx) * kPageBytes;
+-                BOOL ok = is_write
+-                              ? WriteFile(handle, ptr, sl.expected_bytes, nullptr, &sl.ov)
+-                              : ReadFile(handle, ptr, sl.expected_bytes, nullptr, &sl.ov);
++
++                const BOOL okay = is_write ? WriteFile(handle, ptr, sl.expected_bytes, nullptr, &sl.ov)
++                                           : ReadFile(handle, ptr, sl.expected_bytes, nullptr, &sl.ov);
+                 ++syscalls;
+-                if (!ok) {
+-                    DWORD gle = GetLastError();
+-                    if (gle == ERROR_IO_PENDING) {
+-                        ++inflight;
+-                    } else if (!is_write && gle == ERROR_HANDLE_EOF) {
+-                        if (proof_enabled) exact_io.eof();
+-                        std::memset(ptr, 0, sl.expected_bytes);
+-                        free_slots.push_back(sid);
+-                    } else {
+-                        if (proof_enabled) exact_io.fail();
+-                        std::fprintf(stderr, "MFlashKV %s failed: gle=%lu block=%llu len=%u\n",
+-                                     is_write ? "WriteFile" : "ReadFile",
+-                                     static_cast<unsigned long>(gle),
+-                                     static_cast<unsigned long long>(r.start_block), r.len);
+-                        free_slots.push_back(sid);
+-                        if (first_err == 0)
+-                            first_err = -EIO;
+-                        errors.fetch_add(1, std::memory_order_relaxed);
++                if (!okay) {
++                    const DWORD gle = GetLastError();
++                    if (gle == ERROR_IO_PENDING) continue; // release only after a packet
++                    (void)lifetime.terminal(sid); // not issued; no completion packet
++                    if (proof_enabled) {
++                        if (!is_write && gle == ERROR_HANDLE_EOF) exact_io.eof();
++                        else exact_io.fail();
+                     }
+-                } else {
+-                    if (skip_on_success) {
+-                        note_completion(is_write, sl);
+-                        DWORD xfer = static_cast<DWORD>(sl.ov.InternalHigh);
+-                        if (!is_write && xfer < sl.expected_bytes) {
+-                            std::memset(ptr + xfer, 0, sl.expected_bytes - xfer);
+-                        }
+-                        free_slots.push_back(sid);
+-                    } else {
+-                        ++inflight;
++                    first_err = -EIO;
++                    break;
++                }
++                if (skip_on_success) {
++                    // Inline success with FILE_SKIP_COMPLETION_PORT_ON_SUCCESS has no packet.
++                    const auto outcome = inspect_locked(sl, nullptr);
++                    if (outcome != Completion::unresolved) (void)lifetime.terminal(sid);
++                    if (outcome != Completion::full) {
++                        first_err = -EIO;
++                        break;
+                     }
++                    free_slots.push_back(sid);
+                 }
+             }
+-            if (inflight > 0) {
+-                uint32_t need = (next_run < runs.size()) ? 1 : inflight;
+-                int rc = reap(need);
+-                if (rc != 0 && first_err == 0)
+-                    first_err = rc;
+-                if (rc != 0)
+-                    break;
++            if (first_err != 0) break;
++            if (lifetime.remaining() != 0) {
++                first_err = poll_locked(kNormalWaitMs, &free_slots);
++                if (first_err != 0) break;
+             }
+         }
+-
+-        if (!is_write && first_err == 0)
++        if (first_err != 0) {
++            // A partial issue or short read is an unusable batch. Do not copy
++            // zero-filled or incomplete content into the caller's KV cache.
++            errors.fetch_add(1, std::memory_order_relaxed);
++            retire_locked(first_err);
++        } else if (!is_write) {
+             std::memcpy(caller_buf, aligned_buf, total_bytes);
++        }
+ 
++        // Old ABI: requested blocks and issued syscall counts are not proof.
+         const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count();
+         if (is_write) {
+             write_blocks.fetch_add(count, std::memory_order_relaxed);
+@@ -329,8 +374,9 @@
+             }
+             {
+                 std::lock_guard<std::mutex> io_lk(io_mu);
+-                run_overlapped_locked(true, job.block_ids.data(), job.aligned_buf,
+-                                      static_cast<uint32_t>(job.block_ids.size()));
++                const auto rc = run_overlapped_locked(true, job.block_ids.data(), job.aligned_buf,
++                                                      static_cast<uint32_t>(job.block_ids.size()));
++                if (rc != 0) mark_fault(rc);
+             }
+             {
+                 std::lock_guard<std::mutex> lk(async_mu);
+@@ -366,14 +412,20 @@
+         }
+     }
+ 
+-    ~MFlashKvFile() {
++    bool stop_and_resolve() {
+         {
+             std::lock_guard<std::mutex> lk(async_mu);
+             stop_worker = true;
+         }
+         async_cv.notify_all();
+-        if (worker.joinable())
+-            worker.join();
++        if (worker.joinable()) worker.join();
++        std::lock_guard<std::mutex> lk(io_mu);
++        if (!lifetime.releasable()) retire_locked(-EIO);
++        return lifetime.releasable();
++    }
++
++    ~MFlashKvFile() {
++        assert(!worker.joinable() && lifetime.releasable());
+         if (dma_bounce)
+             _aligned_free(dma_bounce);
+         if (iocp)
+@@ -395,6 +447,7 @@
+                                               uint32_t queue_depth) {
+     if (!path_utf8 || !*path_utf8)
+         return nullptr;
++    if (process_quarantine.load(std::memory_order_acquire)) return nullptr;
+     std::wstring wpath = utf8_to_wide(path_utf8);
+     if (wpath.empty())
+         return nullptr;
+@@ -409,6 +462,10 @@
+     HANDLE h = CreateFileW(wpath.c_str(), access, share, nullptr, disp, flags, nullptr);
+     if (h == INVALID_HANDLE_VALUE)
+         return nullptr;
++    if (process_quarantine.load(std::memory_order_acquire)) {
++        CloseHandle(h); // no IOCP submission exists on this new handle
++        return nullptr;
++    }
+ 
+     if (create_file && writable) {
+         // Mark NTFS sparse so a 10-11 GB 1M-context KV backing file opens instantaneously and uses
+@@ -457,13 +514,29 @@
+         delete f;
+         return nullptr;
+     }
++    if (process_quarantine.load(std::memory_order_acquire)) {
++        delete f; // no caller and no I/O on this new handle
++        return nullptr;
++    }
+     f->skip_on_success = SetFileCompletionNotificationModes(
+         h, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE) != 0;
+-    f->worker = std::thread([f] { f->worker_loop(); });
++    try {
++        f->worker = std::thread([f] { f->worker_loop(); });
++    } catch (...) {
++        delete f; // no caller or pending requests yet
++        return nullptr;
++    }
+     return f;
+ }
+ 
+ MFLASHKV_API void mflashkv_file_close(MFlashKvFile* file) {
++    if (!file) return;
++    if (!file->stop_and_resolve()) {
++        // Intentionally keep the full owner and both handles alive until
++        // process exit. Do not free, reuse, or restart this backing store.
++        std::fprintf(stderr, "MFlashKV: pending IOCP retained; restart the process, do not reload this DLL\n");
++        return;
++    }
+     delete file;
+ }
+ 
+@@ -473,6 +546,7 @@
+                                            uint32_t count) {
+     if (!file || (!block_ids && count > 0) || (!aligned_dst && count > 0))
+         return -EINVAL;
++    if (const auto failed = file->failure()) return failed;
+     file->drain_if_conflicting(block_ids, count);
+     std::lock_guard<std::mutex> lk(file->io_mu);
+     // Note: run_overlapped_locked uses lpOverlapped to recover IoOpSlot! (Patched below.)
+@@ -485,6 +559,7 @@
+                                             uint32_t count) {
+     if (!file || (!block_ids && count > 0) || (!aligned_src && count > 0))
+         return -EINVAL;
++    if (const auto failed = file->failure()) return failed;
+     file->drain_async();
+     std::lock_guard<std::mutex> lk(file->io_mu);
+     return file->run_overlapped_locked(true, block_ids, const_cast<uint8_t*>(aligned_src), count);
+@@ -496,8 +571,8 @@
+                                                   uint32_t count) {
+     if (!file || !file->writable || (!block_ids && count > 0) || (!src && count > 0))
+         return -EINVAL;
+-    if (count == 0)
+-        return 0;
++    if (const auto failed = file->failure()) return failed;
++    if (count == 0) return 0;
+ 
+     AsyncWriteJob job;
+     job.buf_bytes = size_t(count) * kPageBytes;
+@@ -506,9 +581,11 @@
+         return -ENOMEM;
+     std::memcpy(job.aligned_buf, src, job.buf_bytes);
+     job.block_ids.assign(block_ids, block_ids + count);
+-    file->async_write_blocks.fetch_add(count, std::memory_order_relaxed);
+     {
+         std::lock_guard<std::mutex> lk(file->async_mu);
++        if (file->stop_worker) return -EIO;
++        if (const auto failed = file->failure()) return failed;
++        file->async_write_blocks.fetch_add(count, std::memory_order_relaxed);
+         for (uint32_t i = 0; i < count; ++i)
+             file->inflight_blocks.insert(block_ids[i]);
+         file->pending_jobs.fetch_add(1, std::memory_order_release);
+@@ -522,7 +599,7 @@
+     if (!file)
+         return -EINVAL;
+     file->drain_async();
+-    return 0;
++    return file->failure();
+ }
+ 
+ MFLASHKV_API void mflashkv_file_stats(const MFlashKvFile* file, MFlashKvStats* out) {
+@@ -545,6 +622,7 @@
+     std::lock_guard<std::mutex> lk(file->io_mu);
+     *out = file->exact_io.data;
+     out->unbuffered = file->no_buffering ? 1 : 0;
++    if (file->failure() || !file->lifetime.releasable()) out->unsettled = 1;
+     return 0;
+ }
+ 
+diff --git a/mflashkv-wincuda/src/win_cuda/iocp_lifetime.hpp b/mflashkv-wincuda/src/win_cuda/iocp_lifetime.hpp
+new file mode 100644
+--- /dev/null
++++ b/mflashkv-wincuda/src/win_cuda/iocp_lifetime.hpp
+@@ -0,0 +1,86 @@
++#pragma once
++
++// Portable ownership ledger for one serial IOCP batch.
++// Protected by the owning file's io_mu; no Windows API or file access here.
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++namespace mflashkv::lifetime {
++
++enum class Cancel { requested, not_found, failed };
++struct Retirement {
++    std::size_t requested = 0;
++    std::size_t raced = 0; // ERROR_NOT_FOUND is only an observation, not a completion.
++    std::size_t failed = 0;
++    std::size_t remaining = 0;
++};
++
++inline std::optional<std::size_t> slot_index(std::uintptr_t address, std::uintptr_t base,
++                                             std::size_t count, std::size_t stride) noexcept {
++    if (address < base || stride == 0) return std::nullopt;
++    const auto offset = address - base;
++    const auto index = offset / stride;
++    if (offset % stride != 0 || index >= count) return std::nullopt;
++    return index;
++}
++
++class Batch {
++public:
++    bool prepare(std::size_t slots) {
++        if (retired_ || pending_ != 0) return false;
++        issued_.assign(slots, 0); // prepared before any call can reference a slot/bounce buffer
++        return true;
++    }
++    bool issue(std::size_t slot) noexcept {
++        if (retired_ || slot >= issued_.size() || issued_[slot] != 0) return false;
++        issued_[slot] = 1;
++        ++pending_;
++        return true;
++    }
++    bool owned(std::size_t slot) const noexcept {
++        return slot < issued_.size() && issued_[slot] != 0;
++    }
++    bool terminal(std::size_t slot) noexcept {
++        if (!owned(slot)) return false;
++        issued_[slot] = 0;
++        --pending_;
++        return true;
++    }
++    std::size_t remaining() const noexcept { return pending_; }
++    bool releasable() const noexcept { return pending_ == 0; }
++
++    // cancel() can ask the OS, not resolve an ownership claim. poll() may
++    // release only the exact slots of terminal packets it observed. Finite
++    // progress rounds (at most one per pending slot) and two consecutive
++    // empty rounds; the caller separately caps its native poll deadlines.
++    template<class CancelOne, class Poll>
++    Retirement retire(CancelOne cancel, Poll poll) {
++        retired_ = true;
++        Retirement result;
++        for (std::size_t i = 0; i < issued_.size(); ++i) {
++            if (!owned(i)) continue;
++            switch (cancel(i)) {
++                case Cancel::requested: ++result.requested; break;
++                case Cancel::not_found: ++result.raced; break;
++                case Cancel::failed: ++result.failed; break;
++            }
++        }
++        unsigned stalls = 0;
++        while (pending_ != 0 && stalls < 2) {
++            const auto prior = pending_;
++            poll();
++            stalls = pending_ < prior ? 0u : stalls + 1u;
++        }
++        result.remaining = pending_;
++        return result;
++    }
++
++private:
++    std::vector<std::uint8_t> issued_;
++    std::size_t pending_ = 0;
++    bool retired_ = false;
++};
++
++} // namespace mflashkv::lifetime
+diff --git a/mflashkv-wincuda/tests/iocp_lifetime.cpp b/mflashkv-wincuda/tests/iocp_lifetime.cpp
+new file mode 100644
+--- /dev/null
++++ b/mflashkv-wincuda/tests/iocp_lifetime.cpp
+@@ -0,0 +1,107 @@
++// Deterministic native-API model (CPU only): the production batch ledger
++// is the code under test. No timed sleeps, Windows handles, CUDA or SSD.
++#include "../src/win_cuda/iocp_lifetime.hpp"
++#include <cassert>
++#include <cstdio>
++#include <memory>
++#include <vector>
++
++using mflashkv::lifetime::Batch;
++using mflashkv::lifetime::Cancel;
++
++static void normal_completion() {
++    Batch q;
++    assert(q.prepare(2) && q.releasable());
++    assert(q.issue(0) && !q.releasable());
++    assert(!q.issue(0) && !q.prepare(2));
++    assert(q.terminal(0) && !q.terminal(0) && q.releasable());
++    assert(q.issue(0) && q.terminal(0) && q.prepare(2));
++}
++
++static void delayed() {
++    Batch q;
++    assert(q.prepare(4) && q.issue(1) && q.issue(3));
++    std::vector<std::size_t> targeted;
++    unsigned polls = 0;
++    const auto r = q.retire([&](std::size_t s) {
++        targeted.push_back(s);
++        return Cancel::requested;
++    }, [&] {
++        assert(!q.releasable() && !q.prepare(5));
++        if (++polls == 2) assert(q.terminal(3));
++        if (polls == 3) assert(q.terminal(1));
++    });
++    assert((targeted == std::vector<std::size_t>{1,3}));
++    assert(polls == 3 && r.requested == 2 && r.remaining == 0);
++    assert(q.releasable() && !q.issue(1) && !q.prepare(4));
++}
++
++static void cancel_not_found() {
++    Batch q;
++    assert(q.prepare(4) && q.issue(2));
++    unsigned polls = 0;
++    const auto r = q.retire([&](std::size_t s) {
++        assert(s == 2 && q.owned(s));
++        return Cancel::not_found;
++    }, [&] {
++        assert(q.owned(2) && !q.releasable()); // ERROR_NOT_FOUND did not release it
++        if (++polls == 2) assert(q.terminal(2));
++    });
++    assert(r.raced == 1 && r.remaining == 0 && polls == 2);
++}
++
++static void partial_issue() {
++    Batch q;
++    assert(q.prepare(4) && q.issue(0) && q.issue(1));
++    // Slot 1 was reserved immediately before submission; Windows immediately
++    // refused it without queuing a packet. Slots 2 and 3 were never submitted.
++    assert(q.terminal(1));
++    const auto r = q.retire([&](std::size_t s) {
++        assert(s == 0);
++        return Cancel::requested;
++    }, [&] {
++        assert(!q.terminal(99) && !q.terminal(1));
++        assert(q.terminal(0));
++    });
++    assert(r.requested == 1 && r.remaining == 0);
++}
++
++static void repeated_timeout_and_failed_cancel_keep_buffers() {
++    struct Owner {
++        Batch q;
++        unsigned char dma[4096]{};
++        explicit Owner(bool& freed) : freed_(freed) {}
++        ~Owner() { assert(q.releasable()); freed_ = true; }
++        bool& freed_;
++    };
++    bool freed = false;
++    auto owner = std::make_unique<Owner>(freed);
++    owner->dma[4095] = 0xa2;
++    assert(owner->q.prepare(2) && owner->q.issue(0));
++    unsigned polls = 0;
++    const auto first = owner->q.retire([](std::size_t) { return Cancel::failed; }, [&] { ++polls; });
++    assert(first.failed == 1 && first.remaining == 1 && polls == 2);
++    assert(!freed && !owner->q.releasable() && !owner->q.prepare(3) && owner->dma[4095] == 0xa2);
++
++    // Mirror final close: unresolved owner is kept intact. A later fake
++    // terminal completion can verify that the same object is still valid.
++    auto* quarantined = owner.release();
++    const auto retry = quarantined->q.retire([](std::size_t) { return Cancel::not_found; }, [&] { ++polls; });
++    assert(retry.remaining == 1 && polls == 4 && !freed && quarantined->dma[4095] == 0xa2);
++    assert(quarantined->q.terminal(0) && !quarantined->q.terminal(0));
++    delete quarantined; // solely fixture cleanup after proved terminal observation
++    assert(freed);
++}
++
++static void pointer_validation() {
++    using mflashkv::lifetime::slot_index;
++    assert(slot_index(1024,1024,4,32) == 0 && slot_index(1056,1024,4,32) == 1);
++    assert(!slot_index(1000,1024,4,32) && !slot_index(1025,1024,4,32));
++    assert(!slot_index(1152,1024,4,32) && !slot_index(1024,1024,4,0));
++}
++
++int main() {
++    normal_completion(); delayed(); cancel_not_found(); partial_issue();
++    repeated_timeout_and_failed_cancel_keep_buffers(); pointer_validation();
++    std::printf("IOCP lifecycle CPU fixtures: 6/6 PASS (no native handles)\n");
++}
+diff --git a/mflashkv-wincuda/tests/fake_iocp_win32.hpp b/mflashkv-wincuda/tests/fake_iocp_win32.hpp
+new file mode 100644
+--- /dev/null
++++ b/mflashkv-wincuda/tests/fake_iocp_win32.hpp
+@@ -0,0 +1,138 @@
++#pragma once
++// Only the tiny Win32 surface reached by the real low-level host.cu excerpt.
++// A scripted transport; this never opens a file or simulates CUDA.
++#include <algorithm>
++#include <cassert>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <deque>
++#include <cwchar>
++#include <unordered_map>
++#include <vector>
++
++using DWORD = std::uint32_t;
++using ULONG = std::uint32_t;
++using BOOL = int;
++using LONGLONG = std::int64_t;
++using HANDLE = void*;
++using HMODULE = void*;
++using LPCWSTR = const wchar_t*;
++constexpr BOOL FALSE = 0;
++inline auto INVALID_HANDLE_VALUE = reinterpret_cast<HANDLE>(-1);
++constexpr DWORD ERROR_SUCCESS=0, ERROR_HANDLE_EOF=38, ERROR_IO_INCOMPLETE=996,
++    ERROR_IO_PENDING=997, ERROR_NOT_FOUND=1168, ERROR_ACCESS_DENIED=5,
++    ERROR_OPERATION_ABORTED=995, WAIT_TIMEOUT=258, CP_UTF8=65001,
++    GENERIC_READ=1, GENERIC_WRITE=2, FILE_SHARE_READ=4, FILE_SHARE_WRITE=8,
++    OPEN_ALWAYS=16, OPEN_EXISTING=32, FILE_FLAG_OVERLAPPED=64,
++    FILE_FLAG_RANDOM_ACCESS=128, FILE_FLAG_NO_BUFFERING=256, FSCTL_SET_SPARSE=512,
++    FILE_BEGIN=0, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS=1, FILE_SKIP_SET_EVENT_ON_HANDLE=2,
++    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS=4, GET_MODULE_HANDLE_EX_FLAG_PIN=1;
++struct OVERLAPPED { std::uintptr_t Internal, InternalHigh; DWORD Offset, OffsetHigh; };
++struct OVERLAPPED_ENTRY { OVERLAPPED* lpOverlapped; DWORD dwNumberOfBytesTransferred; };
++struct LARGE_INTEGER { LONGLONG QuadPart{}; };
++
++namespace mflashkv { inline constexpr std::uint32_t kBlockBytes=4096; }
++namespace fixture {
++enum class Issue { pending, inline_good, immediate_fail, inline_short };
++enum class Poll { timeout, complete_good, complete_canceled, complete_eof, complete_short };
++enum class Cancel { requested, not_found, denied };
++struct Scheduled { OVERLAPPED* ov; void* data; DWORD count; bool write; };
++inline std::deque<Issue> issue;
++inline std::deque<Poll> poll;
++inline std::deque<Cancel> cancel;
++inline std::deque<Scheduled> active;
++inline std::vector<OVERLAPPED*> canceled;
++inline std::vector<OVERLAPPED*> submitted;
++inline std::unordered_map<void*,std::size_t> owners;
++inline unsigned opens=0, closed=0, pins=0, allocations=0, releases=0;
++inline thread_local DWORD error=0;
++inline bool skip=true;
++inline int h_file, h_port;
++inline void reset() {
++    assert(active.empty() && owners.empty());
++    issue.clear(); poll.clear(); cancel.clear(); canceled.clear(); submitted.clear();
++    opens=closed=pins=allocations=releases=0; skip=true; error=0;
++}
++inline BOOL submit(OVERLAPPED* ov, void* data, DWORD count, bool write) {
++    auto mode=Issue::pending;
++    if (!issue.empty()) { mode=issue.front(); issue.pop_front(); }
++    submitted.push_back(ov);
++    if (mode==Issue::immediate_fail) { error=ERROR_ACCESS_DENIED; return 0; }
++    if (mode==Issue::pending || !skip) {
++        active.push_back({ov,data,count,write});
++        error=ERROR_IO_PENDING;
++        return mode==Issue::pending ? 0 : 1;
++    }
++    const DWORD actual=mode==Issue::inline_short ? count-128 : count;
++    if (!write) std::memset(data,0x6a,actual);
++    ov->Internal=ERROR_SUCCESS; ov->InternalHigh=actual; return 1;
++}
++}
++inline DWORD GetLastError() { return fixture::error; }
++inline int MultiByteToWideChar(DWORD, DWORD, const char* s, int, wchar_t* out, int n) {
++    const auto count=static_cast<int>(std::strlen(s)+1);
++    if (out) for (int i=0;i< std::min(n,count);++i) out[i]=static_cast<unsigned char>(s[i]);
++    return count;
++}
++inline void* _aligned_malloc(std::size_t n,std::size_t a) {
++    void* v=nullptr;
++    if (posix_memalign(&v,a,n)!=0) return nullptr;
++    ++fixture::allocations; fixture::owners[v]=n; return v;
++}
++inline void _aligned_free(void* v) {
++    // OS may still reference only the file-owned bounce buffer, never any
++    // software queue job. A mistaken early free in actual host code fails here.
++    const auto at=fixture::owners.find(v);
++    assert(at!=fixture::owners.end());
++    const auto low=reinterpret_cast<std::uintptr_t>(v);
++    for (const auto& a:fixture::active) {
++        const auto address=reinterpret_cast<std::uintptr_t>(a.data);
++        assert(address<low || address-low>=at->second);
++    }
++    fixture::owners.erase(at);
++    ++fixture::releases; std::free(v);
++}
++inline BOOL GetModuleHandleExW(DWORD, LPCWSTR, HMODULE* p) { ++fixture::pins; *p=&fixture::h_file; return 1; }
++inline HANDLE CreateFileW(const wchar_t*, DWORD,DWORD,void*,DWORD,DWORD,void*) { ++fixture::opens; return &fixture::h_file; }
++inline BOOL DeviceIoControl(HANDLE,DWORD,void*,DWORD,void*,DWORD,DWORD*,OVERLAPPED*) { return 1; }
++inline BOOL GetFileSizeEx(HANDLE,LARGE_INTEGER* n) { n->QuadPart=512LL*4096; return 1; }
++inline BOOL SetFilePointerEx(HANDLE,LARGE_INTEGER,LARGE_INTEGER*,DWORD) { return 1; }
++inline BOOL SetEndOfFile(HANDLE) { return 1; }
++inline HANDLE CreateIoCompletionPort(HANDLE,HANDLE,std::uintptr_t,DWORD) { return &fixture::h_port; }
++inline BOOL SetFileCompletionNotificationModes(HANDLE,std::uint8_t) { return fixture::skip; }
++inline BOOL CloseHandle(HANDLE) { assert(fixture::active.empty()); ++fixture::closed; return 1; }
++inline BOOL ReadFile(HANDLE,void* data,DWORD n,DWORD*,OVERLAPPED* ov) { return fixture::submit(ov,data,n,false); }
++inline BOOL WriteFile(HANDLE,const void* data,DWORD n,DWORD*,OVERLAPPED* ov) { return fixture::submit(ov,const_cast<void*>(data),n,true); }
++inline BOOL GetOverlappedResult(HANDLE,OVERLAPPED* ov,DWORD* actual,BOOL) {
++    *actual=static_cast<DWORD>(ov->InternalHigh);
++    fixture::error=static_cast<DWORD>(ov->Internal);
++    return fixture::error==0;
++}
++inline BOOL CancelIoEx(HANDLE,OVERLAPPED* ov) {
++    const auto found = std::find_if(fixture::active.begin(),fixture::active.end(),
++                                    [&](const auto& p){return p.ov==ov;});
++    assert(found!=fixture::active.end()); // no other batch or terminal slot may be canceled
++    fixture::canceled.push_back(ov);
++    auto plan=fixture::Cancel::requested;
++    if (!fixture::cancel.empty()) { plan=fixture::cancel.front(); fixture::cancel.pop_front(); }
++    if (plan==fixture::Cancel::requested) return 1;
++    fixture::error=plan==fixture::Cancel::not_found ? ERROR_NOT_FOUND : ERROR_ACCESS_DENIED;
++    return 0;
++}
++inline BOOL GetQueuedCompletionStatusEx(HANDLE,OVERLAPPED_ENTRY* e,ULONG,ULONG* n,DWORD,BOOL) {
++    auto step=fixture::Poll::timeout;
++    if (!fixture::poll.empty()) { step=fixture::poll.front(); fixture::poll.pop_front(); }
++    if (step==fixture::Poll::timeout || fixture::active.empty()) {
++        *n=0; fixture::error=WAIT_TIMEOUT; return 0;
++    }
++    auto job=fixture::active.front();
++    fixture::active.pop_front();
++    DWORD actual=job.count,status=0;
++    if (step==fixture::Poll::complete_short) actual-=128;
++    if (step==fixture::Poll::complete_canceled) { actual=0; status=ERROR_OPERATION_ABORTED; }
++    if (step==fixture::Poll::complete_eof) { actual=0; status=ERROR_HANDLE_EOF; }
++    job.ov->Internal=status; job.ov->InternalHigh=actual;
++    if (!job.write && actual) std::memset(job.data,0x6a,actual);
++    e[0]={job.ov,actual}; *n=1; fixture::error=0; return 1;
++}
+diff --git a/mflashkv-wincuda/tests/iocp_host_fixture.cpp b/mflashkv-wincuda/tests/iocp_host_fixture.cpp
+new file mode 100644
+--- /dev/null
++++ b/mflashkv-wincuda/tests/iocp_host_fixture.cpp
+@@ -0,0 +1,138 @@
++// Compiles the real patched low-level host excerpt against a scripted Win32
++// adapter. No model, Windows kernel, SSD or actual driver behavior is tested.
++#include "fixture_host.inc"
++#include <array>
++
++using namespace fixture;
++constexpr std::array<std::uint64_t,3> ids{1,4,7};
++using Data=std::array<unsigned char,3*4096>;
++
++static MFlashKvFile* open_fixture() {
++    auto* f=mflashkv_file_open("fixture-only", 64, 1, 0, 1, 8);
++    assert(f && opens==1);
++    return f;
++}
++
++static void normal_skip_and_queued() {
++    for (const bool mode:{true,false}) {
++        reset();
++        skip=mode;
++        auto* f=open_fixture();
++        Data data{};
++        issue={Issue::inline_good};
++        if (!skip) poll={Poll::complete_good};
++        assert(mflashkv_file_read_blocks(f, ids.data(), data.data(), 1)==0);
++        assert(data[0]==0x6a && data[4095]==0x6a && active.empty() && canceled.empty());
++        mflashkv_file_close(f);
++        assert(closed==2 && owners.empty());
++    }
++}
++
++static void partial_native_issue() {
++    reset();
++    auto* f=open_fixture();
++    Data data{};
++    data.fill(0x71);
++    issue={Issue::pending,Issue::immediate_fail,Issue::pending};
++    poll={Poll::complete_canceled};
++    assert(mflashkv_file_read_blocks(f, ids.data(), data.data(), 3)==-EIO);
++    assert(submitted.size()==2 && canceled.size()==1 && canceled[0]==submitted[0]);
++    assert(active.empty() && data[0]==0x71 && data.back()==0x71);
++    assert(mflashkv_file_read_blocks(f, ids.data(), data.data(), 1)==-EIO);
++    assert(submitted.size()==2); // retired file never resubmits
++    mflashkv_file_close(f);
++    assert(closed==2 && owners.empty());
++}
++
++static void not_found_and_delayed_packet() {
++    reset();
++    auto* f=open_fixture();
++    Data data{};
++    data.fill(0x71);
++    issue={Issue::pending};
++    cancel={Cancel::not_found};
++    poll={Poll::timeout,Poll::timeout,Poll::complete_good};
++    assert(mflashkv_file_read_blocks(f, ids.data(), data.data(), 1)==-ETIMEDOUT);
++    assert(canceled.size()==1 && active.empty() && data[0]==0x71);
++    assert(f->lifetime.releasable());
++    mflashkv_file_close(f);
++    assert(closed==2 && pins==0 && owners.empty());
++}
++
++static void short_and_eof_never_copied() {
++    for (const auto step:{Poll::complete_eof,Poll::complete_short}) {
++        reset();
++        auto* f=open_fixture();
++        Data data{};
++        data.fill(0x71);
++        issue={Issue::pending};
++        poll={step};
++        assert(mflashkv_file_read_blocks(f, ids.data(), data.data(), 1)==-EIO);
++        assert(active.empty() && data[0]==0x71 && data[4095]==0x71);
++        assert(canceled.empty() && f->lifetime.releasable());
++        mflashkv_file_close(f);
++        assert(closed==2 && owners.empty());
++    }
++}
++
++static void completed_async_failure_visible() {
++    reset();
++    auto* f=open_fixture();
++    Data data{};
++    issue={Issue::immediate_fail};
++    assert(mflashkv_file_write_blocks_async(f,ids.data(),data.data(),1)==0);
++    assert(mflashkv_file_drain_writes(f)==-EIO);
++    assert(mflashkv_file_write_blocks_async(f,ids.data(),data.data(),1)==-EIO);
++    mflashkv_file_close(f);
++    assert(canceled.empty() && active.empty() && owners.empty() && closed==2);
++}
++
++static void close_retry_resolves() {
++    reset();
++    auto* f=open_fixture();
++    Data data{};
++    issue={Issue::pending};
++    cancel={Cancel::requested,Cancel::not_found};
++    poll={Poll::timeout,Poll::timeout,Poll::timeout,Poll::complete_canceled};
++    assert(mflashkv_file_read_blocks(f,ids.data(),data.data(),1)==-ETIMEDOUT);
++    assert(active.size()==1 && closed==0 && pins==1 && releases==0);
++    mflashkv_file_close(f);
++    assert(canceled.size()==2 && active.empty() && closed==2 && owners.empty());
++    assert(!mflashkv_file_open("fixture-only",64,1,0,1,8) && opens==1);
++    // Each test in reality is a fresh process. Only this fake adapter can
++    // reset after proving no active packets and that no handle remains.
++    process_quarantine.store(false);
++}
++
++static void repeated_timeout_retains_owner() {
++    reset();
++    auto* f=open_fixture();
++    Data data{};
++    issue={Issue::pending};
++    cancel={Cancel::denied,Cancel::denied};
++    assert(mflashkv_file_read_blocks(f,ids.data(),data.data(),1)==-ETIMEDOUT);
++    assert(active.size()==1 && closed==0 && pins==1 && releases==0);
++    assert(mflashkv_file_read_blocks(f,ids.data(),data.data(),1)==-ETIMEDOUT);
++    assert(mflashkv_file_write_blocks_async(f,ids.data(),data.data(),1)==-ETIMEDOUT);
++    assert(submitted.size()==1 && !mflashkv_file_open("fixture-only",64,1,0,1,8));
++    auto* saved_ov=active.front().ov;
++    const auto* saved_dma=active.front().data;
++    mflashkv_file_close(f); // deliberately does not delete the live owner
++    assert(canceled.size()==2 && active.size()==1 && active.front().ov==saved_ov);
++    assert(active.front().data==saved_dma && owners.count(f->dma_bounce)==1);
++    assert(!f->lifetime.releasable() && closed==0 && releases==0);
++    // Synthetic fixture ending: deliver the missing packet directly, then
++    // clean up its owner. Production does not expose a caller to do this.
++    poll={Poll::complete_canceled};
++    assert(f->poll_locked(0,nullptr)==-EIO && f->lifetime.releasable());
++    delete f;
++    assert(active.empty() && owners.empty() && closed==2);
++}
++
++int main() {
++    unsetenv("STRATA_MFLASHKV_PROOF_NONCE"); // defensive lifetime is not opt-in
++    normal_skip_and_queued(); partial_native_issue(); not_found_and_delayed_packet();
++    short_and_eof_never_copied(); completed_async_failure_visible();
++    close_retry_resolves(); repeated_timeout_retains_owner();
++    std::printf("Actual host C ABI with scripted Win32: 7/7 PASS (not Windows I/O)\n");
++}
+diff --git a/mflashkv-wincuda/tests/run_iocp_host_fixture.py b/mflashkv-wincuda/tests/run_iocp_host_fixture.py
+new file mode 100644
+--- /dev/null
++++ b/mflashkv-wincuda/tests/run_iocp_host_fixture.py
+@@ -0,0 +1,33 @@
++#!/usr/bin/env python3
++"""CPU-only compile of the real low-level C ABI with a scripted Win32 adapter."""
++import pathlib
++import subprocess
++import tempfile
++
++here = pathlib.Path(__file__).resolve().parent
++src = here.parent / "src/win_cuda"
++content = (src / "host.cu").read_text(encoding="utf-8")
++cut = "// ---------------- Full mflashkv::win_cuda C++ CUDA Backend"
++if content.count(cut) != 1:
++    raise SystemExit("unrecognised host C ABI boundary")
++host = content.split(cut, 1)[0]
++for old, new in (("#include <windows.h>\n#include <winioctl.h>", '#include "fake_iocp_win32.hpp"'),
++                 ('#include "mflashkv/win_cuda.hpp"\n', ""), ("#include <cuda_runtime.h>\n", "")):
++    if host.count(old) != 1:
++        raise SystemExit(f"unrecognised platform include {old!r}")
++    host = host.replace(old, new)
++with tempfile.TemporaryDirectory(prefix="mflashkv-iocp-host-fixture-") as p:
++    work = pathlib.Path(p)
++    fixture = (here / "iocp_host_fixture.cpp").read_text(encoding="utf-8")
++    anchor = '#include "fixture_host.inc"'
++    if fixture.count(anchor) != 1:
++        raise SystemExit("unrecognised host fixture anchor")
++    # Keep one translation unit, just as the real .cu: do not present the
++    # DLL's private implementation (anonymous types) to GCC as a public header.
++    unit = work / "fixture.cpp"
++    unit.write_text(fixture.replace(anchor, host), encoding="utf-8")
++    use = ["g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread", "-O2",
++           "-I", str(src), "-I", str(here)]
++    binary = work / "iocp-host-check"
++    subprocess.run(use + [str(unit), "-o", str(binary)], check=True)
++    subprocess.run([str(binary)], check=True)
