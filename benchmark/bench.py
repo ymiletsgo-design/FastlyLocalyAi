@@ -14,10 +14,13 @@ import sys
 import time
 from pathlib import Path
 
+import ssd_1m
+
 SCHEMA = 'fastlylocalyai.rustingstrata.bench.v1'
 AUDITED_COMMIT = 'aaa67e59aa4df87792b5448706e6a38388b7c9de'
 MAX_BODY = 8 * 1024 * 1024  # pinned fork's chat HTTP body limit
 MAX_LINE = 1024 * 1024
+MAX_SSE_FRAGMENTS = 16384
 MAX_REPLY_TEXT = 2 * 1024 * 1024
 LOOPBACK = ('127.0.0.1', '::1')
 REQUEST_ROUTES = {('GET','/v1/models'), ('GET','/api/models'), ('GET','/api/stats'), ('POST','/v1/chat/completions')}
@@ -128,10 +131,11 @@ def iter_sse(resp,start,clock,timeout):
                 yield b'\n'.join(data)
                 data=[];nbytes=0
         elif line.startswith(b'data:'):
+            frame_bytes=len(line)+1
             line=line[5:]
             if line.startswith(b' '): line=line[1:]
-            nbytes+=len(line)
-            if nbytes>MAX_LINE: raise Invalid('SSE event too large')
+            nbytes+=frame_bytes
+            if nbytes>MAX_LINE or len(data)>=MAX_SSE_FRAGMENTS: raise Invalid('SSE event too large')
             data.append(line)
         # Comments/keepalive, event/id/retry are not text tokens.
 
@@ -239,19 +243,22 @@ def pair_delta(after,before,key):
         return d if min(d)>=0 else None
     return None
 
-def matching_log(log,start,m,model):
+def matching_log(log,start,m,model,identity=None):
     state={'effective_loop_passes':None,'loop_evidence':'no matched newly appended request/done log',
            'mflashkv_warnings_in_request_log':None}
     if log is None or start is None: return state
     with log.open('rb') as p:
+        st=os.fstat(p.fileno())
+        if identity is not None and (st.st_dev,st.st_ino)!=identity: return state
+        if st.st_size<start: return state
         p.seek(start); raw=p.read(MAX_LINE+1)
-    if not raw or len(raw)>MAX_LINE: return state
+    if not raw or len(raw)>MAX_LINE or not raw.endswith(b'\n'): return state
     view=re.sub(r'\x1b\[[0-9;?]*[a-zA-Z]','',raw.decode(errors='replace'))
     lines=view.splitlines()
-    rs=[LOGREQ.search(l) for l in lines if 'request:' in l]
-    ds=[LOGDONE.search(l) for l in lines if 'done:' in l]
-    if len(rs)!=1 or len(ds)!=1 or rs[0] is None or ds[0] is None: return state
-    r,d=rs[0].groups(),ds[0].groups()
+    rs=[(i,LOGREQ.search(l)) for i,l in enumerate(lines) if 'request:' in l]
+    ds=[(i,LOGDONE.search(l)) for i,l in enumerate(lines) if 'done:' in l]
+    if len(rs)!=1 or len(ds)!=1 or rs[0][1] is None or ds[0][1] is None or rs[0][0]>=ds[0][0]: return state
+    r,d=rs[0][1].groups(),ds[0][1].groups()
     if r[0]==d[0]==model and int(r[1])==int(d[1])==m['prompt_tokens'] and int(d[2])==m['cached_tokens'] and int(d[3])==m['completion_tokens'] and d[4]==m['finish']:
         state={'effective_loop_passes':int(r[2]),'loop_evidence':'matched local server request+done between start/end',
                'mflashkv_warnings_in_request_log':sum('MFlashKV WARNING:' in l for l in lines)}
@@ -473,9 +480,11 @@ def main(argv=None):
     v.add_argument('--case',choices=PROMPTS)
     v.add_argument('--server-log',type=Path,help='Optional operator-supplied append-only UTF-8 fork log for realized loop_T')
     v.add_argument('--profile',type=Path,help='Optional redacted hardware, binary and model identity file')
+    z=sub.add_parser('ssd-1m',help='Strict paired million-token context/backing-file evidence')
+    ssd_1m.configure(z)
     w=sub.add_parser('compare',help='Compare only like-work benchmark rows')
     w.add_argument('baseline',type=Path);w.add_argument('candidate',type=Path)
-    for k in (v,w): k.add_argument('--out',type=Path,help='Write new JSON only; will not overwrite')
+    for k in (v,w,z): k.add_argument('--out',type=Path,help='Write new JSON only; will not overwrite')
     a=p.parse_args(argv)
     try:
         if a.out and a.out.exists(): raise Invalid('refusing to overwrite an existing report')
@@ -484,19 +493,22 @@ def main(argv=None):
             if a.min_output_tokens is None: a.min_output_tokens=256 if a.lane=='speed' else 1
             if a.lane=='long' and a.case: raise Invalid('built-in long lane uses exactly one generated needle case')
             value=run(a)
+        elif a.cmd=='ssd-1m':
+            value, ssd_status=ssd_1m.run(a,sys.modules[__name__])
         else:
             value=compare(*(kind(safe_json(q.read_bytes()),'report') for q in (a.baseline,a.candidate)))
         blob=json.dumps(value,ensure_ascii=False,indent=2,allow_nan=False)+'\n'
         if a.out:
             with a.out.open('x',encoding='utf-8',newline='\n') as f:f.write(blob)
         else: print(blob,end='')
+        if a.cmd=='ssd-1m': return ssd_status
         if a.cmd=='run':
             rows=[r for r in value['rows'] if not r['warmup']]
             if any(r.get('rejected') for r in value['rows']): return 2
             if a.lane in ('long','quality') and any(not r.get('input_floor_met') or not r.get('cache_regime_met') or not r.get('quality_pass') or (a.lane=='long' and r.get('mflashkv_warnings_in_request_log')) for r in rows): return 3
         return 0
-    except (Invalid,OSError,http.client.HTTPException,KeyError,TypeError) as e:
-        print(f'bench: {str(e) if isinstance(e,Invalid) else type(e).__name__}',file=sys.stderr)
+    except (Invalid,ssd_1m.EvidenceError,OSError,http.client.HTTPException,KeyError,TypeError) as e:
+        print(f'bench: {str(e) if isinstance(e,(Invalid,ssd_1m.EvidenceError)) else type(e).__name__}',file=sys.stderr)
         return 2
 
 if __name__=='__main__': raise SystemExit(main())
