@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import ssd_1m
+import plateau
 
 SCHEMA = 'fastlylocalyai.rustingstrata.bench.v1'
 AUDITED_COMMIT = 'aaa67e59aa4df87792b5448706e6a38388b7c9de'
@@ -490,9 +491,11 @@ def main(argv=None):
     v.add_argument('--profile',type=Path,help='Optional redacted hardware, binary and model identity file')
     z=sub.add_parser('ssd-1m',help='Strict paired million-token context/backing-file evidence')
     ssd_1m.configure(z)
+    q=sub.add_parser('ssd-plateau',help='Offline verification of sustained decode on a physically backed million-token prefix')
+    plateau.configure(q)
     w=sub.add_parser('compare',help='Compare only like-work benchmark rows')
     w.add_argument('baseline',type=Path);w.add_argument('candidate',type=Path)
-    for k in (v,w,z): k.add_argument('--out',type=Path,help='Write new JSON only; will not overwrite')
+    for k in (v,w,z,q): k.add_argument('--out',type=Path,help='Write new JSON only; will not overwrite')
     a=p.parse_args(argv)
     try:
         if a.out and a.out.exists(): raise Invalid('refusing to overwrite an existing report')
@@ -503,13 +506,15 @@ def main(argv=None):
             value=run(a)
         elif a.cmd=='ssd-1m':
             value, ssd_status=ssd_1m.run(a,sys.modules[__name__])
+        elif a.cmd=='ssd-plateau':
+            value, ssd_status=plateau.run(a,sys.modules[__name__])
         else:
             value=compare(*(kind(safe_json(q.read_bytes()),'report') for q in (a.baseline,a.candidate)))
         blob=json.dumps(value,ensure_ascii=False,indent=2,allow_nan=False)+'\n'
         if a.out:
             with a.out.open('x',encoding='utf-8',newline='\n') as f:f.write(blob)
         else: print(blob,end='')
-        if a.cmd=='ssd-1m': return ssd_status
+        if a.cmd in ('ssd-1m','ssd-plateau'): return ssd_status
         if a.cmd=='run':
             rows=[r for r in value['rows'] if not r['warmup']]
             if any(r.get('rejected') for r in value['rows']): return 2

@@ -254,6 +254,25 @@ class TestLoopback(unittest.TestCase):
         self.assertEqual(self.s.n,passes)
         self.assertIn(want,r['passes'][-1]['rejected'])
 
+    def test_exact_loopback_proof_joins_offline_plateau_fixture(self):
+        from test_plateau import capture,h
+        self.s.change_trace=lambda x,n: x.update(plateau_prefix={'tokens':1_000_000,'ids_sha256':h('token ids fixture'),
+                                                                 'qsa_active':[3,7],'qsa_layout':[3,7,11]})
+        p,proof=self.invoke()
+        self.assertEqual(p.returncode,4,p.stderr)
+        c=capture(proof,self.output.read_bytes())
+        timing=self.output.with_name('offline-capture.json')
+        timing.write_bytes(bench.canonical(c))
+        calls=self.s.n
+        r=subprocess.run([sys.executable,'-B',str(HERE/'bench.py'),'ssd-plateau','--proof',str(self.output),
+                          '--capture',str(timing)],capture_output=True,timeout=10)
+        self.assertEqual(r.returncode,4,r.stderr)
+        report=json.loads(r.stdout)
+        self.assertEqual(report['status'],'synthetic_only')
+        self.assertTrue(report['all_windows_arithmetic_at_target'])
+        self.assertFalse(report['target_verified'])
+        self.assertEqual(self.s.n,calls,'offline plateau must not send requests')
+
     def test_two_full_fixture_passes_no_hardware_claim(self):
         p,r=self.invoke()
         self.assertEqual(p.returncode,4,p.stderr)

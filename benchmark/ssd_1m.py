@@ -154,13 +154,29 @@ def ints(obj, keys, message):
     return obj
 
 
+def qsa_layer_order(value):
+    return (type(value) is list and 1 <= len(value) <= 128
+            and all(type(i) is int and 0 <= i < 256 for i in value)
+            and value == sorted(set(value)))
+
+
+def plateau_prefix(x, prompt):
+    need(type(x) is dict and set(x) == {'tokens','ids_sha256','qsa_layout','qsa_active'}
+         and type(x['tokens']) is int and FLOOR <= x['tokens'] <= prompt and x['tokens'] % 4 == 0
+         and type(x['ids_sha256']) is str and re.fullmatch(r'[0-9a-f]{64}',x['ids_sha256']) is not None
+         and qsa_layer_order(x['qsa_layout']) and qsa_layer_order(x['qsa_active'])
+         and set(x['qsa_active']) <= set(x['qsa_layout']),
+         'invalid observed full plateau prefix or QSA layer manifest')
+    return x
+
+
 def check_trace(x, row, plan):
     fields = {'schema', 'source', 'session', 'request_id', 'input_sha256', 'cache_path_sha256',
               'binary_sha256', 'rendered_tokens', 'runner_tokens', 'identical_prompt_ids',
               'prefill_uncached_tokens', 'prefill_done', 'canary_token_offsets', 'medium',
               'unbuffered', 'page_bytes', 'start', 'after_prefill', 'after_decode',
               'working_set_peak_bytes', 'device_vram_peak_bytes', 'device_vram_total_bytes'}
-    need(isinstance(x, dict) and set(x) == fields and x['schema'] == TRACE_SCHEMA, 'incomplete or unknown trace schema')
+    need(isinstance(x, dict) and set(x) in (fields, fields|{'plateau_prefix'}) and x['schema'] == TRACE_SCHEMA, 'incomplete or unknown trace schema')
     need(x['source'] in (NATIVE_SOURCE, TEST_SOURCE), 'trace has no supported capture origin')
     need(valid_nonce(x['session']), 'invalid trace session')
     need(all(x[k] == row[k] for k in ('request_id', 'input_sha256'))
@@ -184,7 +200,8 @@ def check_trace(x, row, plan):
     memory = ints({k:x[k] for k in memkeys}, memkeys, 'invalid RAM/VRAM measurement')
     need(memory['working_set_peak_bytes'] > 0 and 0 < memory['device_vram_peak_bytes'] <= memory['device_vram_total_bytes'],
          'missing/incompatible RAM or VRAM peak')
-    return {'source': x['source'], 'session':x['session'], 'token_offsets':offsets,
+    prefix = {'plateau_prefix':plateau_prefix(x['plateau_prefix'],prompt)} if 'plateau_prefix' in x else {}
+    return {'source': x['source'], 'session':x['session'], 'token_offsets':offsets, **prefix,
             'prefill_io':delta(native[0],native[1]), 'decode_io':delta(native[1],native[2]), 'memory':memory,
             'start':native[0], 'end':native[2]}
 
@@ -301,7 +318,12 @@ def run(a, core):
     if type(server['train_ctx']) is int:
         reported_server['train_ctx'] = server['train_ctx']
     reported_identity = {k:identity[k] for k in ('source_commit','binary_sha256','adapter_sha256','weights_sha256')}
+    # Hash only: a separate timed collector can match the declared settings
+    # without publishing paths or hardware/profile labels. Not an attestation.
+    subject = {'identity':identity, 'model_sha256':reported_server['model_sha256'],
+               'ctx':ctx, 'loop_passes':a.loop_passes, 'effective_options':server['effective_options']}
     report = {'schema':'fastlylocalyai.ssd1m.v1','status':'rejected','server':reported_server,
+              'plateau_subject_sha256':core.sha(core.canonical(subject)),
               'hardware_independently_verified':False, 'media_pressure_provenance':'local_capture_not_authenticated',
               'operator_identity_hashes_unverified':reported_identity, 'requested_prompt_floor_tokens':FLOOR,
               'request_sha256':core.sha(wire), 'input_sha256':core.sha(text.encode()), 'seed':a.seed,
@@ -359,7 +381,8 @@ def run(a, core):
                 else:
                     t0, t1 = report['passes'][0]['trace'], row['trace']
                     need(t0['source'] == t1['source'] and t0['session'] == t1['session'] and t0['end'] == t1['start']
-                         and t0['token_offsets'] == t1['token_offsets'], 'trace session/counters/token offsets changed between passes')
+                         and t0['token_offsets'] == t1['token_offsets'] and t0.get('plateau_prefix') == t1.get('plateau_prefix'),
+                         'trace session/counters/token offsets or observed prefix changed between passes')
                     need(sum(t[k]['read_bytes'] for t in (t0,t1) for k in ('prefill_io','decode_io')) > 0,
                          'only SSD spill, no completed NVMe readback')
             prior_tail = end_stats
@@ -372,6 +395,7 @@ def run(a, core):
     if not trace:
         report['status'] = 'http_1m_pair_only_no_ssd_proof'
         return redacted(report,core), 4
+    report['plateau_page_width'] = pages_per_block
     if report['passes'][0]['trace']['source'] == TEST_SOURCE:
         report['status'] = 'synthetic_only'
         return redacted(report,core), 4
