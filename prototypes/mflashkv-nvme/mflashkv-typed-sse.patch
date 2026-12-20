@@ -1,0 +1,502 @@
+diff --git a/src/gpu_model.rs b/src/gpu_model.rs
+index 19651c3..5114460 100644
+--- a/src/gpu_model.rs
++++ b/src/gpu_model.rs
+@@ -3663,6 +3663,7 @@ impl<'a> GpuModel<'a> {
+         let is_eagle = self.mtp.as_ref().is_some_and(|h| h.eagle.is_some());
+         let mut d = if head { g.get::<i32>(&self.amax, 0, 1)?[0] as u32 } else { if !is_eagle { g.sync()?; } 0 };
+         if self.finish(nt, gq, Some((hid, head, short_on)))? && head { d = self.gpu.get::<i32>(&self.amax, 0, 1)?[0] as u32; }
++        if let Some(mf) = &self.mflashkv { mf.ssd.check_io()?; }
+         let h = self.mtp.as_mut().unwrap();
+         h.pos += nt;
+         if let Some(eg) = &h.eagle {
+@@ -4461,6 +4462,8 @@ impl<'a> GpuModel<'a> {
+     }
+ 
+     fn after_forward(&mut self, nt: usize) -> anyhow::Result<()> {
++        // Logits/argmax readback (or an explicit sync) has joined the mailbox.
++        if let Some(mf) = &self.mflashkv { mf.ssd.check_io()?; }
+         self.pos += nt;
+         if let Some(df) = self.dflash.as_mut() {
+             df.pend_ctx = nt;
+@@ -4478,6 +4481,14 @@ impl<'a> GpuModel<'a> {
+         Ok(())
+     }
+ 
++    /// Refuse a new request on a backing store whose planner state is no longer trusted.
++    pub fn mflashkv_check_io(&self) -> anyhow::Result<()> {
++        for p in self.parts() {
++            if let Some(mf) = &p.mflashkv { mf.ssd.check_io()?; }
++        }
++        Ok(())
++    }
++
+     /// A successful reply must not hide a failure in a queued MFlashKV write.
+     pub fn mflashkv_finish_request(&self) -> anyhow::Result<()> {
+         let mut part = Some(self);
+@@ -4547,8 +4558,8 @@ impl<'a> GpuModel<'a> {
+                 }
+                 g.mflashkv_gather_kv(mf.stage.miss_slots_d, chunk.len(), kc_addr, vc_addr, mf.stage.pages_d, mf.k_blk_bytes, mf.v_blk_bytes, mf.pages_per_blk as usize)?;
+                 g.sync()?;
+-                let rc = mf.ssd.write_pages_async(&page_ids, mf.stage.pages_h);
+-                anyhow::ensure!(rc == 0, "MFlashKV async write failed rc={rc} on layer {il}");
++                mf.ssd.write_pages_async(&page_ids, mf.stage.pages_h)
++                    .with_context(|| format!("flushing MFlashKV layer {il}"))?;
+             }
+         }
+         Ok(())
+@@ -4591,8 +4602,8 @@ impl<'a> GpuModel<'a> {
+                 let lp = lp_arc.lock().unwrap();
+                 (0..mf.pages_per_blk).map(|part| lp.ssd_page_of(b0 as usize, part)).collect()
+             };
+-            let rc = mf.ssd.read_pages(&page_ids, mf.stage.pages_h);
+-            anyhow::ensure!(rc == 0, "MFlashKV prefill partial-block reload failed rc={rc}");
++            mf.ssd.read_pages(&page_ids, mf.stage.pages_h)
++                .with_context(|| format!("reloading MFlashKV partial block on prefill layer {il}"))?;
+             unsafe {
+                 *mf.stage.ctrl_h = 1;
+                 *mf.stage.miss_slots_h = slot0;
+@@ -4618,8 +4629,8 @@ impl<'a> GpuModel<'a> {
+             }
+             g.mflashkv_gather_kv(mf.stage.miss_slots_d, chunk.len(), kc.addr(), vc.addr(), mf.stage.pages_d, mf.k_blk_bytes, mf.v_blk_bytes, mf.pages_per_blk as usize)?;
+             g.sync()?;
+-            let rc = mf.ssd.write_pages_async(&page_ids, mf.stage.pages_h);
+-            anyhow::ensure!(rc == 0, "MFlashKV prefill async write failed rc={rc}");
++            mf.ssd.write_pages_async(&page_ids, mf.stage.pages_h)
++                .with_context(|| format!("enqueuing MFlashKV pages on prefill layer {il}"))?;
+         }
+         Ok(())
+     }
+@@ -4670,8 +4681,8 @@ impl<'a> GpuModel<'a> {
+                     }
+                     lp.ssd_reads += wave.len() as u64;
+                 }
+-                let rc = mf.ssd.read_pages(&page_ids, mf.stage.pages_h);
+-                anyhow::ensure!(rc == 0, "MFlashKV prefill read_pages failed rc={rc} on layer {il}");
++                mf.ssd.read_pages(&page_ids, mf.stage.pages_h)
++                    .with_context(|| format!("reading MFlashKV attention pages on prefill layer {il}"))?;
+                 unsafe { *mf.stage.ctrl_h = wave.len() as i32; }
+                 g.mflashkv_scatter_kv(mf.stage.ctrl_d, mf.stage.miss_slots_d, mf.stage.pages_d, kc.addr(), vc.addr(), mf.k_blk_bytes, mf.v_blk_bytes, mf.pages_per_blk as usize)?;
+                 g.sync()?;
+diff --git a/src/main.rs b/src/main.rs
+index 27afe4e..5da943f 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -4836,6 +4836,24 @@ fn open_browser(url: &str) {
+ }
+ 
+ /// One Messages API stream event.
++// Keep the generation error for logging while best-effort sending exactly one
++// terminal error to a connected OpenAI client whose SSE response already began.
++fn openai_stream_generation<T>(w: &mut impl Write, res: anyhow::Result<T>, open: bool) -> anyhow::Result<T> {
++    if open && let Err(err) = &res
++        && err.is::<rusting_strata::mflashkv::MFlashKvIoError>() {
++        let report = json!({"error": {
++            "type": "mflashkv_io_error",
++            "message": "MFlashKV scratch I/O failed; start a new process with a fresh scratch path"
++        }});
++        let _ = write!(w, "data: {report}\n\n");
++    }
++    res
++}
++
++fn openai_stream_done(w: &mut impl Write, last: serde_json::Value) -> std::io::Result<()> {
++    write!(w, "data: {last}\n\ndata: [DONE]\n\n")
++}
++
+ fn sse(w: &mut impl Write, v: serde_json::Value) -> anyhow::Result<()> { Ok(write!(w, "event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or_default())?) }
+ 
+ /// A whole reply split into (reasoning, answer) at `</think>`, as a streamed reply is split piece by piece.
+@@ -5289,11 +5307,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+             if !matches!(r, Runner::Slot(_)) { start(&mut busy); }
+             // Whether the prompt reached the model: a client that left while it waited in the queue is not logged.
+             let mut prefilled = false;
++            let mut stream_started = head_sent;
+             let res = (|| -> anyhow::Result<(Vec<u32>, bool)> {
+                 let logits;
+                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
+                 // The head goes out before the prompt runs, and comments follow it while the prompt runs (`serve::alive`).
+-                if req.stream { write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?; }
++                if req.stream {
++                    write!(w, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{cors}\r\n", cors = serve::cors(&w))?;
++                    stream_started = true;
++                }
++                if let Runner::Gpu(g) = r { g.mflashkv_check_io()?; }
+                 let (chat_ids, chat_logits, chat_cached) = serve::alive(&w, req.stream, || anyhow::Ok(match &vision_prompt {
+                     Some(p) => {
+                         // The history's rows are kept for the next turn, as `chat` keeps its tokens (#143).
+@@ -5308,6 +5331,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+                     }
+                     None => r.chat(tok, &prompt, &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false), &system, &mut _live)?,
+                 }))?;
++                if let Runner::Gpu(g) = r { g.mflashkv_check_io()?; }
+                 if io_start.is_some() {
+                     proof_runner_tokens = Some(chat_ids.len());
+                     proof_same_ids = chat_ids == ids;
+@@ -5398,24 +5422,15 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+             let ms = |d: Duration| d.as_secs_f64() * 1e3;
+             let mut last = serve::Last { at: created, model: name.into(), system_tokens: n_system, cached_tokens: cached,
+                 prompt_tokens: ids.len(), completion_tokens: k, prefill_ms: ms(t1 - t0), decode_ms: ms(decoded), finish: String::new() };
+-            // The next request starts from the saved history state or from scratch. A stream that already started is just cut off.
+-            let (out, stop) = match res {
++            let gone = res.is_err() && serve::gone(&w);
++            let (out, stop) = match openai_stream_generation(&mut w, res, stream_started && req.stream && !gone && !anth) {
+                 Ok(x) => x,
+                 Err(err) => {
+                     // Logged with the tokens decoded so far, which a client that left may have received.
+-                    let gone = serve::gone(&w);
+                     last.finish = if gone { "cut" } else { "error" }.into();
+                     // A request that failed before its prefill ended measured no prefill speed (t1 is still t0).
+                     if !prefilled { last.prefill_ms = 0.0; }
+                     if prefilled || !gone { log(&last, &experts, &drafts); }
+-                    if req.stream && !gone && !anth
+-                        && err.downcast_ref::<rusting_strata::mflashkv::MFlashKvDrainError>().is_some() {
+-                        let report = json!({"error": {
+-                            "type": "mflashkv_io_error",
+-                            "message": "MFlashKV scratch write failed; start a new process with a fresh scratch path"
+-                        }});
+-                        let _ = write!(w, "data: {report}\n\n");
+-                    }
+                     if !req.stream && !gone {
+                         say!("request {i}: {err:#}");
+                         let sent = send(&mut w, "500 Internal Server Error", json!({"error": {"message": format!("{err:#}"), "type": "server_error"}}));
+@@ -5494,7 +5509,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+                 let mut last = chunk(json!({}), Some(finish));
+                 last["usage"] = usage;
+                 last["timings"] = timings;
+-                Ok(write!(w, "data: {last}\n\ndata: [DONE]\n\n")?)
++                Ok(openai_stream_done(&mut w, last)?)
+             } else {
+                 let message = match &calls { Some(c) => calls_json(c, false), None => {
+                     let (r, a) = split_think(think_open, &hold.text);
+@@ -5508,6 +5523,71 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+     }
+ }
+ 
++#[cfg(test)]
++mod mflashkv_sse_tests {
++    use super::*;
++    use rusting_strata::mflashkv::{MFlashKvIoError, MFlashKvIoOp};
++
++    fn scripted_stream(op: Option<MFlashKvIoOp>, content: &str) -> (String, anyhow::Result<()>) {
++        let mut wire = Vec::new();
++        let chunk = |delta: serde_json::Value, finish: Option<&str>| json!({"choices":[{"delta":delta, "finish_reason":finish}]});
++        send_split(&mut wire, &chunk, (String::new(), content.into())).unwrap();
++        let generation = op.map_or(Ok(()), |op| {
++            Err(anyhow::Error::new(MFlashKvIoError { op, rc: -112 }).context("scripted backing-store failure"))
++        });
++        let result = openai_stream_generation(&mut wire, generation, true)
++            .and_then(|_| Ok(openai_stream_done(&mut wire, chunk(json!({}), Some("stop")))?));
++        (String::from_utf8(wire).unwrap(), result)
++    }
++
++    #[test]
++    fn prefill_enqueue_or_read_failure_is_single_error_before_any_delta() {
++        for op in [MFlashKvIoOp::EnqueueWrite, MFlashKvIoOp::Read] {
++            let (wire, result) = scripted_stream(Some(op), "");
++            assert_eq!(result.unwrap_err().downcast_ref::<MFlashKvIoError>().unwrap().op, op);
++            assert!(wire.ends_with("\n\n"));
++            let body = wire.strip_prefix("data: ").unwrap().strip_suffix("\n\n").unwrap();
++            let event: serde_json::Value = serde_json::from_str(body).unwrap(); // exactly one event, no [DONE]
++            assert_eq!(event["error"]["type"], "mflashkv_io_error");
++            assert!(event.get("choices").is_none());
++        }
++    }
++
++    #[test]
++    fn decode_read_or_final_drain_failure_does_not_finish_partial_reply() {
++        for op in [MFlashKvIoOp::Read, MFlashKvIoOp::DrainWrites] {
++            let (wire, result) = scripted_stream(Some(op), "already sent");
++            assert_eq!(result.unwrap_err().downcast_ref::<MFlashKvIoError>().unwrap().op, op);
++            let frames: Vec<_> = wire.trim_end().split("\n\n").collect();
++            assert_eq!(frames.len(), 2);
++            let first: serde_json::Value = serde_json::from_str(frames[0].strip_prefix("data: ").unwrap()).unwrap();
++            assert_eq!(first["choices"][0]["delta"]["content"], "already sent");
++            let last: serde_json::Value = serde_json::from_str(frames[1].strip_prefix("data: ").unwrap()).unwrap();
++            assert_eq!(last["error"]["type"], "mflashkv_io_error");
++            assert!(!wire.contains("[DONE]"));
++            assert!(!wire.contains("\"finish_reason\":\"stop\""));
++        }
++    }
++
++    #[test]
++    fn normal_stream_keeps_delta_finish_and_done() {
++        let (wire, result) = scripted_stream(None, "normal reply");
++        result.unwrap();
++        assert_eq!(wire, concat!("data: {\"choices\":[{\"delta\":{\"content\":\"normal reply\"},\"finish_reason\":null}]}\n\n",
++            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"));
++    }
++
++    #[test]
++    fn other_errors_and_streams_that_cannot_receive_an_openai_event_are_untouched() {
++        let mut wire = Vec::new();
++        let other = anyhow::anyhow!("decode failed").context("MFlashKV scratch I/O failed");
++        assert!(openai_stream_generation::<()>(&mut wire, Err(other), true).is_err());
++        let io = MFlashKvIoError { op: MFlashKvIoOp::Read, rc: -23 };
++        assert!(openai_stream_generation::<()>(&mut wire, Err(io.into()), false).is_err());
++        assert!(wire.is_empty());
++    }
++}
++
+ #[cfg(test)]
+ mod messages_api_tests {
+     use super::*;
+diff --git a/src/mflashkv.rs b/src/mflashkv.rs
+index 20e9eab..bef1077 100644
+--- a/src/mflashkv.rs
++++ b/src/mflashkv.rs
+@@ -69,14 +69,20 @@ pub fn backing_path() -> PathBuf {
+     default_backing_directory().join(format!("mflashkv-{}-{stamp}-{ordinal}.bin", std::process::id()))
+ }
+ 
+-#[derive(Debug)]
+-pub struct MFlashKvDrainError(pub i32);
+-impl std::fmt::Display for MFlashKvDrainError {
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub enum MFlashKvIoOp { Read, Write, EnqueueWrite, DrainWrites }
++
++#[derive(Clone, Copy, Debug, Eq, PartialEq)]
++pub struct MFlashKvIoError {
++    pub op: MFlashKvIoOp,
++    pub rc: i32,
++}
++impl std::fmt::Display for MFlashKvIoError {
+     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        write!(out, "MFlashKV backing I/O did not complete successfully (rc={})", self.0)
++        write!(out, "MFlashKV backing I/O {:?} failed (rc={})", self.op, self.rc)
+     }
+ }
+-impl std::error::Error for MFlashKvDrainError {}
++impl std::error::Error for MFlashKvIoError {}
+ 
+ // ---------------- Dynamic FFI to mflashkv_wincuda.dll ----------------
+ 
+@@ -212,6 +218,7 @@ pub struct SsdStore {
+     pub path: PathBuf,
+     pub total_pages: u64,
+     proof_enabled: bool,
++    io_failure: OnceLock<MFlashKvIoError>,
+     proof_misses: AtomicU64,
+     proof_truncations: AtomicU64,
+     proof_dropped: AtomicU64,
+@@ -251,6 +258,7 @@ impl SsdStore {
+             total_pages,
+             proof_enabled: api.io_proof.is_some()
+                 && std::env::var("STRATA_MFLASHKV_PROOF_NONCE").is_ok_and(|s| valid_proof_nonce(&s)),
++            io_failure: OnceLock::new(),
+             proof_misses: AtomicU64::new(0),
+             proof_truncations: AtomicU64::new(0),
+             proof_dropped: AtomicU64::new(0),
+@@ -259,40 +267,49 @@ impl SsdStore {
+     }
+ 
+     #[inline]
+-    pub fn read_pages(&self, page_ids: &[u64], aligned_dst: *mut u8) -> i32 {
+-        if page_ids.is_empty() {
+-            return 0;
+-        }
+-        self.proof_return(unsafe { (self.api.read_blocks)(self.handle, page_ids.as_ptr(), aligned_dst, page_ids.len() as u32) })
++    pub fn read_pages(&self, page_ids: &[u64], aligned_dst: *mut u8) -> Result<(), MFlashKvIoError> {
++        self.check_io()?;
++        if page_ids.is_empty() { return Ok(()); }
++        let rc = unsafe { (self.api.read_blocks)(self.handle, page_ids.as_ptr(), aligned_dst, page_ids.len() as u32) };
++        self.io_result(MFlashKvIoOp::Read, rc)
+     }
+ 
+     #[inline]
+-    pub fn write_pages(&self, page_ids: &[u64], aligned_src: *const u8) -> i32 {
+-        if page_ids.is_empty() {
+-            return 0;
+-        }
+-        self.proof_return(unsafe { (self.api.write_blocks)(self.handle, page_ids.as_ptr(), aligned_src, page_ids.len() as u32) })
++    pub fn write_pages(&self, page_ids: &[u64], aligned_src: *const u8) -> Result<(), MFlashKvIoError> {
++        self.check_io()?;
++        if page_ids.is_empty() { return Ok(()); }
++        let rc = unsafe { (self.api.write_blocks)(self.handle, page_ids.as_ptr(), aligned_src, page_ids.len() as u32) };
++        self.io_result(MFlashKvIoOp::Write, rc)
+     }
+ 
+     #[inline]
+-    pub fn write_pages_async(&self, page_ids: &[u64], src: *const u8) -> i32 {
+-        if page_ids.is_empty() {
+-            return 0;
+-        }
+-        self.proof_return(unsafe { (self.api.write_blocks_async)(self.handle, page_ids.as_ptr(), src, page_ids.len() as u32) })
++    pub fn write_pages_async(&self, page_ids: &[u64], src: *const u8) -> Result<(), MFlashKvIoError> {
++        self.check_io()?;
++        if page_ids.is_empty() { return Ok(()); }
++        let rc = unsafe { (self.api.write_blocks_async)(self.handle, page_ids.as_ptr(), src, page_ids.len() as u32) };
++        self.io_result(MFlashKvIoOp::EnqueueWrite, rc)
+     }
+ 
+-    pub fn drain_writes(&self) -> anyhow::Result<()> {
+-        let rc = self.proof_return(unsafe { (self.api.drain_writes)(self.handle) });
+-        if rc != 0 { return Err(MFlashKvDrainError(rc).into()); }
+-        Ok(())
++    pub fn drain_writes(&self) -> Result<(), MFlashKvIoError> {
++        // Even a poisoned store still needs to drain work it already accepted.
++        let rc = unsafe { (self.api.drain_writes)(self.handle) };
++        self.io_result(MFlashKvIoOp::DrainWrites, rc)?;
++        self.check_io()
++    }
++
++    #[inline]
++    pub(crate) fn check_io(&self) -> Result<(), MFlashKvIoError> {
++        match self.io_failure.get() { Some(err) => Err(*err), None => Ok(()) }
+     }
+ 
+-    fn proof_return(&self, rc: i32) -> i32 {
+-        if rc != 0 && self.proof_enabled {
++    fn io_result(&self, op: MFlashKvIoOp, rc: i32) -> Result<(), MFlashKvIoError> {
++        if rc == 0 { return Ok(()); }
++        if self.proof_enabled {
+             self.proof_ffi_rejections.fetch_add(1, Ordering::Relaxed);
+         }
+-        rc
++        // The planner may already have published a slot or page. A failed store
++        // is not safe to reuse, and later drains must not erase the first cause.
++        Err(*self.io_failure.get_or_init(|| MFlashKvIoError { op, rc }))
+     }
+ 
+     pub(crate) fn note_proof_misses(&self, misses: usize, dropped: usize) {
+@@ -335,6 +352,121 @@ impl Drop for SsdStore {
+     }
+ }
+ 
++#[cfg(all(test, unix))]
++mod mflashkv_io_tests {
++    use super::*;
++    use std::ffi::{c_char, c_void};
++    use std::ptr;
++    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++
++    struct Fake {
++        rc: [i32; 4],
++        calls: [AtomicUsize; 4],
++    }
++
++    fn call(h: *mut MFlashKvFileOpaque, op: usize) -> i32 {
++        let f = unsafe { &*h.cast::<Fake>() };
++        f.calls[op].fetch_add(1, Relaxed);
++        f.rc[op]
++    }
++    unsafe extern "C" fn open(_: *const c_char, _: u64, _: i32, _: i32, _: i32, _: u32) -> *mut MFlashKvFileOpaque { ptr::null_mut() }
++    unsafe extern "C" fn close(h: *mut MFlashKvFileOpaque) { drop(unsafe { Box::from_raw(h.cast::<Fake>()) }); }
++    unsafe extern "C" fn read(h: *mut MFlashKvFileOpaque, _: *const u64, _: *mut u8, _: u32) -> i32 { call(h, 0) }
++    unsafe extern "C" fn write(h: *mut MFlashKvFileOpaque, _: *const u64, _: *const u8, _: u32) -> i32 { call(h, 1) }
++    unsafe extern "C" fn enqueue(h: *mut MFlashKvFileOpaque, _: *const u64, _: *const u8, _: u32) -> i32 { call(h, 2) }
++    unsafe extern "C" fn drain(h: *mut MFlashKvFileOpaque) -> i32 { call(h, 3) }
++    unsafe extern "C" fn stats(_: *const MFlashKvFileOpaque, _: *mut MFlashKvStats) {}
++
++    fn store(rc: [i32; 4]) -> SsdStore {
++        static API: OnceLock<DllApi> = OnceLock::new();
++        SsdStore {
++            api: API.get_or_init(|| DllApi {
++                _lib: libloading::os::unix::Library::this().into(),
++                open, close, read_blocks: read, write_blocks: write, write_blocks_async: enqueue,
++                drain_writes: drain, stats, io_proof: None,
++            }),
++            handle: Box::into_raw(Box::new(Fake { rc, calls: std::array::from_fn(|_| AtomicUsize::new(0)) })).cast(),
++            path: "scripted-fake".into(), total_pages: 8, proof_enabled: true, io_failure: OnceLock::new(),
++            proof_misses: AtomicU64::new(0), proof_truncations: AtomicU64::new(0),
++            proof_dropped: AtomicU64::new(0), proof_ffi_rejections: AtomicU64::new(0),
++        }
++    }
++
++    fn calls(s: &SsdStore) -> [usize; 4] {
++        let f = unsafe { &*s.handle.cast::<Fake>() };
++        std::array::from_fn(|i| f.calls[i].load(Relaxed))
++    }
++
++    #[test]
++    fn fake_early_enqueue_error_keeps_first_cause_and_still_drains() {
++        let s = store([0, 0, -112, -995]);
++        let expected = MFlashKvIoError { op: MFlashKvIoOp::EnqueueWrite, rc: -112 };
++        let res = s.write_pages_async(&[1], ptr::null());
++        assert_eq!(res, Err(expected));
++        let err = anyhow::Error::from(res.unwrap_err()).context("prefill output");
++        assert_eq!(err.downcast_ref::<MFlashKvIoError>(), Some(&expected));
++        assert_eq!(s.read_pages(&[1], ptr::null_mut()), Err(expected));
++        assert_eq!(s.drain_writes(), Err(expected));
++        assert_eq!(calls(&s), [0, 0, 1, 1]);
++        assert_eq!(s.proof_ffi_rejections.load(Relaxed), 2);
++    }
++
++    #[test]
++    fn fake_prefill_read_and_final_drain_remain_distinguishable() {
++        let s = store([-38, 0, 0, 0]);
++        let expected = MFlashKvIoError { op: MFlashKvIoOp::Read, rc: -38 };
++        assert_eq!(s.read_pages(&[1], ptr::null_mut()), Err(expected));
++        assert_eq!(s.drain_writes(), Err(expected)); // A later successful drain does not clear poison.
++
++        let s = store([0, 0, 0, -1117]);
++        assert_eq!(s.write_pages_async(&[1], ptr::null()), Ok(()));
++        assert_eq!(s.drain_writes(), Err(MFlashKvIoError { op: MFlashKvIoOp::DrainWrites, rc: -1117 }));
++        assert_eq!(calls(&s), [0, 0, 1, 1]);
++    }
++
++    fn decode_miss(s: Arc<SsdStore>) -> (i32, u64) {
++        let mut planner = LayerPlanner::new(0, 7, 8, 8, 2048, 2048, 1, 0);
++        planner.mark_on_ssd(0);
++        let layer = Arc::new(Mutex::new(planner));
++        let step = [4_i32, 0]; // Write block 1 but read block 0.
++        let selection = [1_i32, 0];
++        let mut physical = [0_i32; 2];
++        let mut ctrl = [88_i32; 64];
++        let mut miss_slots = [0_i32; MAX_STAGE_PAGES];
++        let mut pages = [0_u8; PAGE_BYTES];
++        let mut ctx = DecodeCbCtx {
++            ssd: s, layer: layer.clone(),
++            stage_step_in: step.as_ptr() as usize, stage_sel_in: selection.as_ptr() as usize,
++            stage_sel_phys: physical.as_mut_ptr() as usize, stage_ctrl: ctrl.as_mut_ptr() as usize,
++            stage_miss_slots: miss_slots.as_mut_ptr() as usize, stage_pages: pages.as_mut_ptr() as usize,
++            nt: 1, sst: 2, top_blks: 1,
++        };
++        unsafe { decode_plan_callback((&mut ctx as *mut DecodeCbCtx).cast::<c_void>()); }
++        let reads = layer.lock().unwrap().ssd_reads;
++        (ctrl[0], reads)
++    }
++
++    #[test]
++    fn fake_decode_read_failure_is_latched_and_never_advertises_staged_pages() {
++        let s = Arc::new(store([-23, 0, 0, 0]));
++        assert_eq!(decode_miss(s.clone()), (0, 0));
++        assert_eq!(s.check_io(), Err(MFlashKvIoError { op: MFlashKvIoOp::Read, rc: -23 }));
++        assert_eq!(decode_miss(s.clone()), (0, 0));
++        assert_eq!(calls(&s), [1, 0, 0, 0]);
++    }
++
++    #[test]
++    fn fake_success_keeps_decode_pages_and_drains_without_error() {
++        let s = Arc::new(store([0; 4]));
++        assert_eq!(decode_miss(s.clone()), (1, 1));
++        assert_eq!(s.write_pages(&[1], ptr::null()), Ok(()));
++        assert_eq!(s.write_pages_async(&[1], ptr::null()), Ok(()));
++        assert_eq!(s.drain_writes(), Ok(()));
++        assert_eq!(calls(&s), [1; 4]);
++        assert_eq!(s.proof_ffi_rejections.load(Relaxed), 0);
++    }
++}
++
+ // ---------------- Exact-LRU Per-Layer Block Cache Planner ----------------
+ 
+ pub struct LayerPlanner {
+@@ -781,12 +913,12 @@ pub unsafe extern "C" fn decode_plan_callback(user: *mut std::ffi::c_void) {
+                 page_ids.push(lp.ssd_page_of(b, part));
+             }
+         }
+-        let rc = ctx.ssd.read_pages(&page_ids, pages_h);
+-        if rc != 0 {
+-            eprintln!(
+-                "MFlashKV WARNING: decode read_pages failed rc={rc} on layer {} ({n_miss} blocks)",
+-                lp.model_layer
+-            );
++        if ctx.ssd.read_pages(&page_ids, pages_h).is_err() {
++            // Complete the mailbox handshake without publishing stale/partial
++            // staging pages. The host checks the latched failure after the
++            // graph completes and before the step can return decoded tokens.
++            ctrl[0] = 0;
++            return;
+         }
+         lp.ssd_reads += n_miss as u64;
+     }
