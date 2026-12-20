@@ -1,0 +1,231 @@
+diff --git a/mflashkv-wincuda/src/win_cuda/host.cu b/mflashkv-wincuda/src/win_cuda/host.cu
+--- a/mflashkv-wincuda/src/win_cuda/host.cu
++++ b/mflashkv-wincuda/src/win_cuda/host.cu
+@@ -6,6 +6,7 @@
+ #define MFLASHKV_BUILD_DLL
+ #include "mflashkv_c.h"
+ #include "io_proof.hpp"
++#include "planning_scratch.hpp"
+ #include "mflashkv/win_cuda.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -135,6 +136,8 @@
+     // MmProbeAndLockPages contention with CUDA-pinned host memory during FILE_FLAG_NO_BUFFERING).
+     std::vector<IoOpSlot> slots;
+     std::vector<OVERLAPPED_ENTRY> entries;
++    mflashkv::planning::Scratch<mflashkv::planning::IoRun> run_scratch{mflashkv::planning::retained_runs};
++    mflashkv::planning::Scratch<uint32_t> slot_scratch{mflashkv::planning::retained_slots};
+     uint8_t* dma_bounce = nullptr;
+     size_t dma_bounce_bytes = 0;
+ 
+@@ -177,34 +180,20 @@
+         if (entries.size() < 64)
+             entries.resize(64);
+ 
+-        // Coalesce consecutive blocks into runs up to kMaxCoalesceBlocks (128 KiB).
+-        struct Run {
+-            uint64_t start_block;
+-            uint32_t first_idx;
+-            uint32_t len;
+-        };
+-        std::vector<Run> runs;
+-        runs.reserve(count);
+-        for (uint32_t i = 0; i < count;) {
+-            uint64_t b0 = block_ids[i];
+-            if (b0 >= num_blocks) {
+-                if (proof_enabled) exact_io.fail();
+-                errors.fetch_add(1, std::memory_order_relaxed);
+-                return -ERANGE;
+-            }
+-            uint32_t len = 1;
+-            while (i + len < count && len < kMaxCoalesceBlocks &&
+-                   block_ids[i + len] == b0 + len && (b0 + len) < num_blocks) {
+-                ++len;
+-            }
+-            runs.push_back({b0, i, len});
+-            i += len;
++        // Under io_mu. No ordering or byte-offset changes; large one-off
++        // batches retain their original per-call allocation behavior.
++        std::vector<mflashkv::planning::IoRun> transient_runs;
++        auto& runs = run_scratch.for_batch(count, transient_runs);
++        if (!mflashkv::planning::coalesce(block_ids, count, num_blocks, kMaxCoalesceBlocks, runs)) {
++            if (proof_enabled) exact_io.fail();
++            errors.fetch_add(1, std::memory_order_relaxed);
++            return -ERANGE;
+         }
+ 
+         uint32_t next_run = 0;
+         uint32_t inflight = 0;
+-        std::vector<uint32_t> free_slots;
+-        free_slots.reserve(max_inflight);
++        std::vector<uint32_t> transient_slots;
++        auto& free_slots = slot_scratch.for_batch(max_inflight, transient_slots);
+         for (uint32_t s = 0; s < max_inflight; ++s)
+             free_slots.push_back(max_inflight - 1 - s);
+ 
+@@ -254,7 +243,7 @@
+             while (next_run < runs.size() && !free_slots.empty()) {
+                 uint32_t sid = free_slots.back();
+                 free_slots.pop_back();
+-                const Run& r = runs[next_run++];
++                const auto& r = runs[next_run++];
+                 IoOpSlot& sl = slots[sid];
+                 std::memset(&sl.ov, 0, sizeof(sl.ov));
+                 const uint64_t byte_off = r.start_block * uint64_t(kPageBytes);
+diff --git a/mflashkv-wincuda/src/win_cuda/planning_scratch.hpp b/mflashkv-wincuda/src/win_cuda/planning_scratch.hpp
+new file mode 100644
+--- /dev/null
++++ b/mflashkv-wincuda/src/win_cuda/planning_scratch.hpp
+@@ -0,0 +1,49 @@
++#pragma once
++
++// Per-file scratch, accessed only under the existing io_mu lock.
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++namespace mflashkv::planning {
++struct IoRun {
++    std::uint64_t start_block;
++    std::uint32_t first_idx;
++    std::uint32_t len;
++};
++
++inline constexpr std::uint32_t retained_runs = 8192;   // normal 32 MiB/4096 B staging cap
++inline constexpr std::uint32_t retained_slots = 1024; // max native IOCP concurrency
++
++template<class T, class Alloc = std::allocator<T>>
++struct Scratch {
++    using List = std::vector<T, Alloc>;
++    explicit Scratch(std::size_t limit) : limit_(limit) {}
++    List& for_batch(std::size_t n, List& transient) {
++        auto& dst = n <= limit_ ? saved_ : transient;
++        dst.clear();
++        dst.reserve(n);
++        return dst;
++    }
++private:
++    List saved_;
++    std::size_t limit_;
++};
++
++// Exact ordered coalescing from the pinned work path. Does not sort or dedup:
++// callers index destination pages by first_idx, including repeated reads.
++template<class Runs>
++bool coalesce(const std::uint64_t* block_ids, std::uint32_t count,
++              std::uint64_t num_blocks, std::uint32_t max_coalesce, Runs& runs) {
++    for (std::uint32_t i = 0; i < count;) {
++        const auto start = block_ids[i];
++        if (start >= num_blocks) return false;
++        std::uint32_t len = 1;
++        while (len < count - i && len < max_coalesce && len < num_blocks - start
++               && block_ids[i+len] == start + len) ++len;
++        runs.push_back({start,i,len});
++        i += len;
++    }
++    return true;
++}
++}
+diff --git a/mflashkv-wincuda/tests/planning_scratch.cpp b/mflashkv-wincuda/tests/planning_scratch.cpp
+new file mode 100644
+--- /dev/null
++++ b/mflashkv-wincuda/tests/planning_scratch.cpp
+@@ -0,0 +1,98 @@
++// Isolate allocation count and ordered I/O-plan parity on CPU. No SSD/GPU.
++#include "../src/win_cuda/planning_scratch.hpp"
++#include <cassert>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <numeric>
++#include <vector>
++
++using namespace mflashkv::planning;
++static unsigned allocation_calls = 0;
++template<class T> struct Counting : std::allocator<T> {
++    using value_type = T;
++    template<class U> struct rebind { using other = Counting<U>; };
++    Counting() = default;
++    template<class U> Counting(const Counting<U>&) {}
++    T* allocate(std::size_t n) {
++        ++allocation_calls;
++        return std::allocator<T>{}.allocate(n);
++    }
++};
++using Runs = std::vector<IoRun,Counting<IoRun>>;
++using Slots = std::vector<std::uint32_t,Counting<std::uint32_t>>;
++
++// Frozen baseline output in fixture: independent loop from unchanged pinned behavior.
++bool reference(const std::vector<std::uint64_t>& x, Runs& out, std::uint64_t limit) {
++    out.reserve(x.size());
++    for (std::uint32_t i=0;i<x.size();) {
++        auto b=x[i];
++        if (b>=limit) return false;
++        std::uint32_t n=1;
++        while (i+n<x.size() && n<32 && x[i+n]==b+n && b+n<limit) n++;
++        out.push_back({b,i,n});
++        i+=n;
++    }
++    return true;
++}
++template<class T>
++void fill_slots(T& v, std::uint32_t count) {
++    for (std::uint32_t i=0;i<count;i++) v.push_back(count-i-1);
++}
++void equal(const Runs& a, const Runs& b) {
++    assert(a.size()==b.size());
++    for (std::size_t i=0;i<a.size();i++) {
++        assert(a[i].start_block==b[i].start_block);
++        assert(a[i].first_idx==b[i].first_idx);
++        assert(a[i].len==b[i].len);
++    }
++}
++
++int main() {
++    Scratch<IoRun,Counting<IoRun>> run_scratch(retained_runs);
++    Scratch<std::uint32_t,Counting<std::uint32_t>> slot_scratch(retained_slots);
++    unsigned old_alloc=0,new_alloc=0;
++    for (std::uint32_t r=0;r<1000;r++) {
++        std::vector<std::uint64_t> in(512);
++        for (std::size_t j=0;j<in.size();j++) {
++            // Alternating contiguous runs, random strides, duplicate page IDs.
++            const auto group=(j+7*r)%64;
++            in[j]=group<40 ? 20+j : (r*513u+(j/3)*36u)%9971u;
++        }
++        allocation_calls=0;
++        Runs expected;
++        Slots e_slots;
++        e_slots.reserve(256);
++        fill_slots(e_slots,256);
++        assert(reference(in,expected,10000));
++        old_alloc+=allocation_calls;
++
++        allocation_calls=0;
++        Runs temp_runs;
++        Slots temp_slots;
++        auto& runs=run_scratch.for_batch(in.size(),temp_runs);
++        auto& slots=slot_scratch.for_batch(256,temp_slots);
++        fill_slots(slots,256);
++        assert(coalesce(in.data(),512,10000,32,runs));
++        new_alloc+=allocation_calls;
++        equal(expected,runs);
++        assert(e_slots==slots);
++    }
++    assert(old_alloc==2000 && new_alloc==2);
++
++    Runs transient, expect;
++    std::vector<std::uint64_t> big(16384);
++    std::iota(big.begin(),big.end(),0);
++    auto& fallback=run_scratch.for_batch(big.size(),transient);
++    assert(&fallback==&transient && coalesce(big.data(),16384,16385,32,fallback));
++    assert(reference(big,expect,16385));
++    equal(expect,fallback);
++    Runs a;
++    auto& kept=run_scratch.for_batch(512,a);
++    assert(&kept!=&a && kept.empty() && kept.capacity()<big.size());
++    std::uint64_t invalid[]={7,8,1,10000};
++    auto& out=run_scratch.for_batch(4,a);
++    assert(!coalesce(invalid,4,10000,32,out));
++    assert(out.size()==2 && out[0].len==2 && out[1].start_block==1);
++    std::printf("batches=1000 original_allocations=%u reused_allocations=%u same_plan=true large_oneoff=true invalid_refused=true\n",old_alloc,new_alloc);
++}
