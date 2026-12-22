@@ -66,10 +66,16 @@ def numeric(value, name):
     if type(value) not in (int,float) or not math.isfinite(value) or value<0: raise Invalid(f'{name} must be finite and non-negative')
     return float(value)
 
-def safe_json(blob):
+def safe_json(blob, *, unique=False):
+    def pairs(xs):
+        result={}
+        for k,v in xs:
+            if k in result: raise ValueError('duplicate JSON member')
+            result[k]=v
+        return result
     try:
         def reject(x): raise ValueError(f'not a JSON number: {x}')
-        return json.loads(blob,parse_constant=reject)
+        return json.loads(blob.decode('utf-8') if unique else blob,parse_constant=reject,object_pairs_hook=pairs if unique else None)
     except (UnicodeError, ValueError):
         raise Invalid('invalid JSON in localhost response or metadata') from None
 
@@ -146,15 +152,74 @@ def iter_sse(resp,start,clock,timeout):
             data.append(line)
         # Comments/keepalive, event/id/retry are not text tokens.
 
-def parse_stream(resp, model, cap, start, clock, timeout):
+def iter_native_receipt(resp,start,clock,timeout):
+    """Pinned Rust native framing only; normal SSE benchmark consumers keep iter_sse."""
+    nbytes=nlines=0
+    def line():
+        nonlocal nbytes,nlines
+        b=resp.readline(65537)
+        if clock()-start>timeout: raise Invalid('receipt deadline exceeded')
+        if not b: return None
+        nlines+=1; nbytes+=len(b)
+        if nlines>8192 or nbytes>1048576 or len(b)>65536 or not b.endswith(b'\n'):
+            raise Invalid('invalid or oversized native receipt line')
+        return b[:-2] if b.endswith(b'\r\n') else b[:-1]
+    while True:
+        part=line()
+        if part is None: return
+        if line()!=b'': raise Invalid('missing native SSE frame delimiter')
+        if part==b': keep-alive':
+            yield None
+        elif part.startswith(b'data: '):
+            yield part[6:]
+        else:
+            raise Invalid('unexpected native SSE field')
+
+def strict_chunk(m,first,model):
+    """Validate keys, types and order BEFORE generic text/reasoning normalization."""
+    allowed={'id','created','model','object','choices'}
+    if type(m.get('id')) is not str or m.get('model')!=model or m.get('object')!='chat.completion.chunk':
+        raise Invalid('invalid native receipt chunk envelope')
+    sid=re.fullmatch(r'chatcmpl-(0|[1-9][0-9]{0,19})',m['id'])
+    if not sid or int(sid[1])>2**64-1: raise Invalid('invalid native request ID')
+    created=m.get('created')
+    if type(created) is not int or not 1<=created<=2**64-1:
+        raise Invalid('missing or invalid native creation time')
+    c=m.get('choices')
+    if type(c) is not list or len(c)!=1 or type(c[0]) is not dict or set(c[0])!={'index','delta','finish_reason'}:
+        raise Invalid('invalid native receipt choice')
+    choice=c[0]; d=choice['delta']; finish=choice['finish_reason']
+    if type(choice['index']) is not int or choice['index']!=0 or type(d) is not dict:
+        raise Invalid('invalid native choice index or delta')
+    if first:
+        ok=finish is None and d=={'role':'assistant','content':''}
+    elif finish is None:
+        key=next(iter(d),None)
+        ok=len(d)==1 and key in ('content','reasoning_content') and type(d[key]) is str and bool(d[key])
+    else:
+        allowed|={'usage','timings'}
+        ok=type(finish) is str and finish in ('stop','length') and not d and type(m.get('usage')) is dict and type(m.get('timings')) is dict
+    if not ok or not set(m)<=allowed: raise Invalid('invalid native receipt event or event order')
+
+def parse_stream(resp, model, cap, start, clock, timeout, *, strict_receipt=False):
     usage=timing=finish=stream_id=first_visible=first_text=None
     had_done=False
     content=[];thought=[];nchars=0
-    for part in iter_sse(resp,start,clock,timeout):
+    source=iter_native_receipt if strict_receipt else iter_sse
+    created=None
+    for part in source(resp,start,clock,timeout):
+        if strict_receipt and part is None:
+            if finish is not None: raise Invalid('keepalive after native terminal')
+            continue
         if part==b'[DONE]':
             had_done=True
             break
-        m=kind(safe_json(part),'SSE event')
+        m=kind(safe_json(part,unique=strict_receipt),'SSE event')
+        if strict_receipt:
+            if finish is not None: raise Invalid('event after native terminal')
+            strict_chunk(m,stream_id is None,model)
+            if stream_id is None: created=m.get('created')
+            elif m.get('created')!=created: raise Invalid('native creation time changed')
         if 'error' in m: raise Invalid('server emitted an error event')
         if 'model' in m and m['model'] != model: raise Invalid('response model differs from preflight model')
         if 'id' in m:
@@ -183,12 +248,17 @@ def parse_stream(resp, model, cap, start, clock, timeout):
             if item.get('finish_reason') is not None:
                 if finish is not None: raise Invalid('duplicate terminal finish event')
                 finish=item['finish_reason']
+        if strict_receipt and (len(choices)!=1 or
+                ((finish is not None) != ('usage' in m)) or ((finish is not None) != ('timings' in m))):
+            raise Invalid('receipt requires final usage and timings on the finish event')
         if m.get('usage') is not None:
             if usage is not None: raise Invalid('duplicate terminal usage')
             usage=kind(m['usage'],'usage')
         if m.get('timings') is not None:
             if timing is not None: raise Invalid('duplicate terminal timings')
             timing=kind(m['timings'],'timings')
+    if strict_receipt and had_done and resp.read(1):
+        raise Invalid('trailing bytes after terminal receipt stream')
     if not had_done or stream_id is None or finish not in ('stop','length') or usage is None or timing is None:
         raise Invalid('incomplete stream, missing native timings, or unsupported finish; no client-timing substitute')
     pn=nat(usage.get('prompt_tokens'),'usage.prompt_tokens',1)
