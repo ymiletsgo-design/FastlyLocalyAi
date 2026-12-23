@@ -1,0 +1,517 @@
+"""Plan-Act-Verify autonomous agent loop backed by FastlyClient + MemoryStore + LearningEngine."""
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from .learner.engine import LearningEngine
+from .llm import FastlyClient, ToolCall, build_stable_system_prompt, choose_loop_passes, format_tool_calls_xml
+from .memory.store import MemoryStore
+from .swm import SymbolicWorldModel
+from .tools.desktop import DesktopTools, normalize_uia_action
+from .tools.files import FileTools
+from .tools.shell import ShellTool
+from .tools.web import WebTool
+
+BASE_SYSTEM_PROMPT = (
+    "You are Fastly Agent, a fast, exact local Windows computer agent running on Qwen4-35B-A3B. "
+    "Use PowerShell 5.1 syntax (`;` instead of `&&`). Keep edits minimal and verify every result. "
+    "When calling a tool, emit XML like:\n"
+    "<tool_call>\n<function=file_read>\n<parameter=path>\nnotes.md\n</parameter>\n</function>\n</tool_call>\n"
+    "(for swm_run_skill params pass a JSON object inside <parameter=params>). Available tools: "
+    "shell_run(command), file_read(path, start_line?, end_line?), file_write(path, content), "
+    "file_replace(path, old, new), dir_list(path?), file_search(query, path?), "
+    "desktop_windows(), desktop_active_window(), desktop_screen_size(), desktop_screenshot(filename?), "
+    "desktop_uia_inspect(window_title?, max_items?), desktop_uia_action(window_title, query, action?, value?), "
+    "desktop_wait_for_window(title_query, timeout_s?), desktop_wait_for_control(window_title, query, timeout_s?), "
+    "desktop_focus_window(title_query), "
+    "desktop_click(x, y, button?, clicks?), desktop_click_control(window_title, query, button?, clicks?), "
+    "desktop_move(x, y), desktop_scroll(delta, x?, y?), desktop_type(text, interval_ms?), "
+    "desktop_hotkey(keys), desktop_clipboard_get(), desktop_clipboard_set(text), "
+    "desktop_launch_app(target, args?), desktop_wait(seconds?), web_fetch(url), "
+    "swm_inspect(section?), swm_run_skill(name, params?), "
+    "swm_save_skill(name, description, code, params_schema?, tags?), "
+    "swm_upsert_rule(rule_id, domain, precondition, action, postcondition), "
+    "swm_load_blueprint(name), "
+    "swm_log_mistake(mistake_id, trigger, what_went_wrong, root_cause, prevention_rule, regression_check?), "
+    "swm_update_project(action, ...), "
+    "swm_learn_style(rule_id, category, rule, polarity?), "
+    "swm_self_improve(). "
+    "If an executable SWM skill matches your goal, prefer calling swm_run_skill(name, params) in 1 step instead of repeating individual low-level tool calls, passing updated params for new window_title, paths, or values. "
+    "Memory and SWM sections show PAST episodes only — NEVER reply FINAL: claiming an edit, GUI action, or readout succeeded before executing a tool or swm_run_skill in THIS episode. "
+    "When the goal is verified and complete, reply concisely with FINAL: <answer> and NO <tool_call>."
+)
+
+
+def _format_obs_preview(tool_name: str, payload: Any) -> str:
+    """Format compact, information-dense tool output for the LLM context."""
+    if (
+        tool_name == "swm_run_skill"
+        and isinstance(payload, dict)
+        and isinstance(payload.get("steps"), list)
+    ):
+        steps = payload["steps"]
+        lines: list[str] = [
+            f"skill={payload.get('skill', '')} ok={payload.get('ok')} steps={len(steps)}"
+        ]
+        for i, st in enumerate(steps, 1):
+            if isinstance(st, dict) and "elements" in st:
+                if i == len(steps):
+                    lines.append(f"step {i} uia_inspect:\n" + _format_obs_preview("desktop_uia_inspect", st))
+                else:
+                    lines.append(
+                        f"step {i}: uia_inspect window={st.get('window_title', '')} controls={len(st.get('elements') or [])}"
+                    )
+            elif isinstance(st, dict) and isinstance(st.get("control"), dict):
+                ctrl = st["control"]
+                parts = [
+                    f"step {i}: {st.get('action', 'uia_action')}",
+                    str(ctrl.get("automation_id") or ctrl.get("name") or ""),
+                ]
+                if ctrl.get("value") is not None:
+                    parts.append(f"value={str(ctrl['value'])[:100]!r}")
+                if ctrl.get("toggle_state") is not None:
+                    parts.append(f"toggle={ctrl['toggle_state']}")
+                if ctrl.get("selected") is not None:
+                    parts.append(f"selected={ctrl['selected']}")
+                lines.append(" | ".join(p for p in parts if p))
+            else:
+                lines.append(f"step {i}: {json.dumps(st, ensure_ascii=False)[:240]}")
+        return "\n".join(lines)[:2400]
+    if (
+        tool_name == "desktop_uia_inspect"
+        and isinstance(payload, dict)
+        and payload.get("ok")
+        and isinstance(payload.get("elements"), list)
+    ):
+        lines: list[str] = [f"window: {payload.get('window_title', '')}"]
+        for el in payload["elements"]:
+            if not isinstance(el, dict):
+                continue
+            name = str(el.get("name") or "").strip()
+            aid = str(el.get("automation_id") or "").strip()
+            pats = [str(p) for p in (el.get("patterns") or []) if p]
+            if not name and not aid and not pats:
+                continue
+            ct = str(el.get("control_type") or "Control")
+            parts = [ct]
+            if aid:
+                parts.append(aid)
+            if name and name != aid:
+                parts.append(name)
+            if pats:
+                parts.append(f"patterns={','.join(pats)}")
+            val = el.get("value")
+            if val is not None and str(val) != "":
+                parts.append(f"value={str(val)[:80]!r}")
+            if el.get("toggle_state") is not None:
+                parts.append(f"toggle={el['toggle_state']}")
+            if el.get("selected") is not None:
+                parts.append(f"selected={el['selected']}")
+            if el.get("enabled") is False:
+                parts.append("enabled=false")
+            line = " | ".join(parts)
+            if sum(len(x) + 1 for x in lines) + len(line) > 3000:
+                lines.append("... (truncated)")
+                break
+            lines.append(line)
+        return "\n".join(lines)[:3000]
+    return json.dumps(payload, ensure_ascii=False)[:1200]
+
+
+@dataclass
+class EpisodeResult:
+    episode_id: int
+    task_id: str
+    goal: str
+    success: bool
+    answer: str
+    steps: int
+    duration_s: float
+    prompt_tokens: int
+    cached_tokens: int
+    completion_tokens: int
+    avg_decode_tps: float
+    swm_skill_calls: int = 0
+    swm_skill_hits: int = 0
+    tool_runs: list[dict[str, Any]] = field(default_factory=list)
+    reflection: dict[str, Any] = field(default_factory=dict)
+
+
+class AgentRunner:
+    def __init__(
+        self,
+        workspace: Path,
+        state_dir: Path,
+        client: FastlyClient,
+        allow_desktop_input: bool = False,
+        max_steps: int = 10,
+        blueprints: tuple[str, ...] = (),
+    ) -> None:
+        self.workspace = Path(workspace).resolve()
+        self.state_dir = Path(state_dir).resolve()
+        self.client = client
+        self.max_steps = max_steps
+        self.store = MemoryStore(self.state_dir / "agent_memory.sqlite3")
+        self.shell = ShellTool(self.workspace)
+        self.files = FileTools(self.workspace)
+        self.desktop = DesktopTools(self.state_dir / "screenshots", allow_input=allow_desktop_input)
+        self.web = WebTool()
+        self.swm = SymbolicWorldModel(
+            self.state_dir / "swm",
+            self.workspace,
+            self.files,
+            self.shell,
+            self.desktop,
+            blueprints=blueprints,
+        )
+        self.learner = LearningEngine(self.store, self.state_dir / "MEMORY_DIGEST.md", swm=self.swm)
+
+    def _dispatch(self, call: ToolCall) -> tuple[bool, Any]:
+        a = call.arguments
+        try:
+            if call.name == "shell_run":
+                r = self.shell.run(str(a.get("command", "")))
+                return r.ok, {"returncode": r.returncode, "stdout": r.stdout, "stderr": r.stderr, "blocked": r.blocked}
+            if call.name == "file_read":
+                r = self.files.read_file(str(a["path"]), int(a.get("start_line", 1)), a.get("end_line"))
+                return bool(r.get("ok")), r
+            if call.name == "file_write":
+                r = self.files.write_file(str(a["path"]), str(a["content"]))
+                return bool(r.get("ok")), r
+            if call.name == "file_replace":
+                r = self.files.replace_text(str(a["path"]), str(a["old"]), str(a["new"]))
+                return bool(r.get("ok")), r
+            if call.name == "dir_list":
+                r = self.files.list_dir(str(a.get("path", ".")))
+                return bool(r.get("ok")), r
+            if call.name == "file_search":
+                r = self.files.search_text(str(a["query"]), str(a.get("path", ".")))
+                return bool(r.get("ok")), r
+            if call.name == "desktop_windows":
+                r = self.desktop.list_windows()
+                return bool(r.get("ok")), r
+            if call.name == "desktop_active_window":
+                r = self.desktop.active_window()
+                return bool(r.get("ok")), r
+            if call.name == "desktop_screen_size":
+                r = self.desktop.screen_size()
+                return bool(r.get("ok")), r
+            if call.name == "desktop_screenshot":
+                r = self.desktop.screenshot(str(a.get("filename", "screen.png")))
+                return bool(r.get("ok")), r
+            if call.name == "desktop_uia_inspect":
+                r = self.desktop.uia_inspect(
+                    window_title=str(a.get("window_title", "")),
+                    max_items=int(a.get("max_items", 60)),
+                )
+                return bool(r.get("ok")), r
+            if call.name == "desktop_uia_action":
+                r = self.desktop.uia_action(
+                    window_title=str(a.get("window_title", "")),
+                    query=str(a.get("query", "")),
+                    action=str(a.get("action", "invoke")),
+                    value=str(a.get("value", "")),
+                )
+                return bool(r.get("ok")), r
+            if call.name == "desktop_wait_for_window":
+                r = self.desktop.wait_for_window(
+                    str(a.get("title_query", "")),
+                    timeout_s=float(a.get("timeout_s", 5.0)),
+                )
+                return bool(r.get("ok")), r
+            if call.name == "desktop_wait_for_control":
+                r = self.desktop.wait_for_control(
+                    str(a.get("window_title", "")),
+                    str(a.get("query", "")),
+                    timeout_s=float(a.get("timeout_s", 5.0)),
+                )
+                return bool(r.get("ok")), r
+            if call.name == "desktop_focus_window":
+                r = self.desktop.focus_window(str(a.get("title_query", "")))
+                return bool(r.get("ok")), r
+            if call.name == "desktop_click":
+                r = self.desktop.click(
+                    int(a["x"]),
+                    int(a["y"]),
+                    button=str(a.get("button", "left")),
+                    clicks=int(a.get("clicks", 1)),
+                )
+                return bool(r.get("ok")), r
+            if call.name == "desktop_click_control":
+                r = self.desktop.click_control(
+                    str(a.get("window_title", "")),
+                    str(a.get("query", "")),
+                    button=str(a.get("button", "left")),
+                    clicks=int(a.get("clicks", 1)),
+                )
+                return bool(r.get("ok")), r
+            if call.name == "desktop_move":
+                r = self.desktop.move_mouse(int(a["x"]), int(a["y"]))
+                return bool(r.get("ok")), r
+            if call.name == "desktop_scroll":
+                rx = int(a["x"]) if a.get("x") is not None else None
+                ry = int(a["y"]) if a.get("y") is not None else None
+                r = self.desktop.scroll(int(a.get("delta", 0)), x=rx, y=ry)
+                return bool(r.get("ok")), r
+            if call.name == "desktop_type":
+                r = self.desktop.type_text(str(a.get("text", "")), interval_ms=int(a.get("interval_ms", 0)))
+                return bool(r.get("ok")), r
+            if call.name == "desktop_hotkey":
+                r = self.desktop.hotkey(str(a.get("keys", "")))
+                return bool(r.get("ok")), r
+            if call.name == "desktop_clipboard_get":
+                r = self.desktop.clipboard_get()
+                return bool(r.get("ok")), r
+            if call.name == "desktop_clipboard_set":
+                r = self.desktop.clipboard_set(str(a.get("text", "")))
+                return bool(r.get("ok")), r
+            if call.name == "desktop_launch_app":
+                args_list = a.get("args") if isinstance(a.get("args"), list) else None
+                r = self.desktop.launch_app(str(a.get("target", "")), args=args_list)
+                return bool(r.get("ok")), r
+            if call.name == "desktop_wait":
+                r = self.desktop.wait(float(a.get("seconds", 0.5)))
+                return bool(r.get("ok")), r
+            if call.name == "web_fetch":
+                r = self.web.fetch(str(a["url"]))
+                return bool(r.get("ok")), r
+            if call.name == "swm_inspect":
+                r = self.swm.inspect(str(a.get("section", "all")))
+                return bool(r.get("ok")), r
+            if call.name == "swm_run_skill":
+                params = a.get("params")
+                if not isinstance(params, dict):
+                    params = {}
+                r = self.swm.run_skill(str(a.get("name", "")), params=params)
+                return bool(r.get("ok")), r
+            if call.name == "swm_save_skill":
+                ps = a.get("params_schema") if isinstance(a.get("params_schema"), dict) else None
+                tags = a.get("tags") if isinstance(a.get("tags"), list) else None
+                r = self.swm.save_skill(
+                    name=str(a.get("name", "")),
+                    description=str(a.get("description", "")),
+                    code=str(a.get("code", "")),
+                    params_schema=ps,
+                    tags=[str(t) for t in tags] if tags is not None else None,
+                    verified=False,
+                )
+                return bool(r.get("ok")), r
+            if call.name == "swm_upsert_rule":
+                rule = self.swm.upsert_rule(
+                    rule_id=str(a.get("rule_id", "")),
+                    domain=str(a.get("domain", "general")),
+                    precondition=str(a.get("precondition", "")),
+                    action=str(a.get("action", "")),
+                    postcondition=str(a.get("postcondition", "")),
+                    confirmed=True,
+                )
+                self.swm.compile_markdown()
+                return True, {"ok": True, "rule": rule}
+            if call.name == "swm_load_blueprint":
+                r = self.swm.load_blueprint(str(a.get("name", "")))
+                return bool(r.get("ok")), r
+            if call.name == "swm_log_mistake":
+                r = self.swm.log_mistake(
+                    mistake_id=str(a.get("mistake_id", "")),
+                    trigger=str(a.get("trigger", "")),
+                    what_went_wrong=str(a.get("what_went_wrong", "")),
+                    root_cause=str(a.get("root_cause", "")),
+                    prevention_rule=str(a.get("prevention_rule", "")),
+                    regression_check=str(a.get("regression_check", "")),
+                )
+                return bool(r.get("ok")), r
+            if call.name == "swm_update_project":
+                extra = {k: v for k, v in a.items() if k != "action"}
+                r = self.swm.update_project(str(a.get("action", "")), **extra)
+                return bool(r.get("ok")), r
+            if call.name == "swm_learn_style":
+                r = self.swm.learn_style(
+                    rule_id=str(a.get("rule_id", "")),
+                    category=str(a.get("category", "general")),
+                    rule=str(a.get("rule", "")),
+                    polarity=str(a.get("polarity", "do")),
+                    source="agent_tool",
+                )
+                return bool(r.get("ok")), r
+            if call.name == "swm_self_improve":
+                r = self.swm.self_improve()
+                return bool(r.get("ok")), r
+            return False, {"error": f"Unknown tool: {call.name}"}
+        except Exception as exc:
+            return False, {"error": str(exc)}
+
+    def run_task(
+        self,
+        goal: str,
+        task_id: str = "task",
+        verifier: Callable[[str, list[dict[str, Any]]], bool] | None = None,
+        use_memory: bool = True,
+        learn: bool = True,
+        max_tokens: int = 512,
+    ) -> EpisodeResult:
+        t0 = time.perf_counter()
+        if learn:
+            self.swm.observe_user_message(goal)
+        skills = self.store.search_skills(goal, limit=4) if use_memory else []
+        aps = self.store.list_anti_patterns(limit=5) if use_memory else []
+        digest = self.learner.read_digest() if use_memory else ""
+        sys_prompt = build_stable_system_prompt(BASE_SYSTEM_PROMPT, digest, skills, aps)
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": goal},
+        ]
+        tool_runs: list[dict[str, Any]] = []
+        consolidation_runs: list[dict[str, Any]] = []
+        swm_skill_calls = 0
+        swm_skill_hits = 0
+        seen_calls: dict[str, int] = {}
+        consec_err = 0
+        total_pt = 0
+        total_cached = 0
+        total_ct = 0
+        tps_sum = 0.0
+        tps_cnt = 0
+        answer = ""
+        steps = 0
+
+        for step_idx in range(1, self.max_steps + 1):
+            steps = step_idx
+            lp = choose_loop_passes(
+                base_passes=1,
+                consecutive_errors=consec_err,
+                is_planning_step=(step_idx == 1),
+                max_passes=self.client.max_loop_passes,
+            )
+            resp = self.client.chat(messages, max_tokens=max_tokens, temperature=0.0, loop_passes=lp)
+            total_pt += resp.prompt_tokens
+            total_cached += resp.cached_tokens
+            total_ct += resp.completion_tokens
+            if resp.decode_tps > 0:
+                tps_sum += resp.decode_tps
+                tps_cnt += 1
+
+            raw_assistant = resp.text
+            if resp.tool_calls:
+                tc_str = format_tool_calls_xml(resp.tool_calls)
+                raw_assistant = (raw_assistant + "\n" + tc_str).strip()
+            messages.append({"role": "assistant", "content": raw_assistant})
+
+            if not resp.tool_calls:
+                action_kws = (
+                    "window ", "file", "inspect", "set ", "submit", "select",
+                    "toggle", "export", "read ", "write ", "update ", "replace", "configure",
+                )
+                if (
+                    step_idx == 1
+                    and not tool_runs
+                    and use_memory
+                    and self.max_steps >= 2
+                    and any(k in goal.lower() for k in action_kws)
+                ):
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "No tool has been executed yet in this episode. Memory entries are from past runs only. "
+                            "Call swm_run_skill or the required tool now to perform and verify the task live."
+                        ),
+                    })
+                    continue
+                answer = resp.text.replace("FINAL:", "").strip()
+                break
+
+            obs_parts: list[str] = []
+            for call in resp.tool_calls:
+                sig = f"{call.name}:{json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)}"
+                seen_calls[sig] = seen_calls.get(sig, 0) + 1
+                guard_msg = self.swm.check_preconditions(call.name, call.arguments)
+                if seen_calls[sig] >= 3:
+                    ok, payload = False, {"error": "Duplicate tool call repeated 3 times; choose a different approach or conclude."}
+                elif guard_msg:
+                    ok, payload = False, {"error": guard_msg, "guarded": True}
+                else:
+                    ok, payload = self._dispatch(call)
+                if ok and call.name not in (
+                    "desktop_uia_inspect",
+                    "desktop_windows",
+                    "desktop_active_window",
+                    "desktop_screen_size",
+                    "file_read",
+                    "dir_list",
+                    "file_search",
+                ):
+                    for k in [
+                        k for k in seen_calls
+                        if k.startswith(("desktop_uia_inspect:", "desktop_windows:", "desktop_active_window:"))
+                    ]:
+                        seen_calls.pop(k, None)
+                if call.name == "swm_run_skill":
+                    swm_skill_calls += 1
+                    if ok:
+                        swm_skill_hits += 1
+                preview = _format_obs_preview(call.name, payload)
+                run_rec = {
+                    "step_idx": step_idx,
+                    "tool_name": call.name,
+                    "args": call.arguments,
+                    "ok": ok,
+                    "result_preview": preview,
+                }
+                tool_runs.append(run_rec)
+                consolidation_runs.append({**run_rec, "payload": payload})
+                consec_err = 0 if ok else consec_err + 1
+                obs_text = f"TOOL_RESULT ({call.name}, ok={ok}):\n{preview}"
+                if not ok:
+                    hint = self.swm.recovery_hint_for_error(call.name, preview)
+                    if hint:
+                        obs_text += f"\nSWM_HINT: {hint}"
+                obs_parts.append(obs_text)
+            messages.append({"role": "user", "content": "\n\n".join(obs_parts)})
+
+        duration_s = time.perf_counter() - t0
+        success = verifier(answer, tool_runs) if verifier else bool(answer)
+        ep_id = self.store.record_episode(
+            task_id=task_id,
+            goal=goal,
+            success=success,
+            steps=steps,
+            duration_s=duration_s,
+            cached_tokens=total_cached,
+            prompt_tokens=total_pt,
+            summary=answer[:300],
+            transcript=messages,
+            tool_runs=tool_runs,
+        )
+        reflection: dict[str, Any] = {}
+        if learn:
+            reflection = self.learner.reflect_episode(
+                task_id=task_id,
+                goal=goal,
+                success=success,
+                tool_runs=consolidation_runs,
+                applied_skill_slugs=[s["slug"] for s in skills],
+            )
+        return EpisodeResult(
+            episode_id=ep_id,
+            task_id=task_id,
+            goal=goal,
+            success=success,
+            answer=answer,
+            steps=steps,
+            duration_s=duration_s,
+            prompt_tokens=total_pt,
+            cached_tokens=total_cached,
+            completion_tokens=total_ct,
+            avg_decode_tps=(tps_sum / tps_cnt if tps_cnt else 0.0),
+            swm_skill_calls=swm_skill_calls,
+            swm_skill_hits=swm_skill_hits,
+            tool_runs=tool_runs,
+            reflection=reflection,
+        )
+
+    def close(self) -> None:
+        self.store.close()
