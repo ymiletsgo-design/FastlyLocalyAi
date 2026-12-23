@@ -705,7 +705,20 @@ def compile_trajectory_skill(
     if not ok:
         return None
 
-    desc = (goal or task_id or slug).strip().splitlines()[0][:120]
+    raw_desc = (goal or task_id or slug).strip().splitlines()[0]
+    desc = raw_desc
+    for pk, pv in sorted(used_params.items(), key=lambda kv: -len(str(kv[1]))):
+        if isinstance(pv, str) and len(pv.strip()) >= 2:
+            sv = pv.strip()
+            desc = re.sub(
+                rf"(?<![A-Za-z0-9_]){re.escape(sv)}(?![A-Za-z0-9_])",
+                f"<{pk}>",
+                desc,
+            )
+    desc = re.sub(r"\s*\[[0-9A-Fa-f]{6}\]", "", desc).strip()
+    if len(seq) >= 2 and not desc.startswith("[1-step skill]"):
+        desc = f"[1-step skill] {desc}"
+    desc = desc[:160]
     params_schema = {k: {"type": type(v).__name__, "default": v} for k, v in used_params.items()}
     tags = sorted(set(tool_tags + [slug]))
     return {

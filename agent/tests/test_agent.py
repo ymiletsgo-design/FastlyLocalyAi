@@ -1166,6 +1166,71 @@ class TestFastlyAgent(unittest.TestCase):
             finally:
                 runner.close()
 
+    def test_swm_compiled_skill_description_is_generalized(self) -> None:
+        from fastly_agent.swm.skill_runtime import compile_trajectory_skill
+
+        tr = [
+            {
+                "tool_name": "desktop_uia_action",
+                "args": {"window_title": "FastlyDesk ERP [97D21D]", "query": "txtOrderId", "action": "set_value", "value": "ORD-C101"},
+                "ok": True,
+                "payload": {"ok": True},
+            },
+            {
+                "tool_name": "desktop_uia_action",
+                "args": {"window_title": "FastlyDesk ERP [97D21D]", "query": "txtAmount", "action": "set_value", "value": "45"},
+                "ok": True,
+                "payload": {"ok": True},
+            },
+        ]
+        compiled = compile_trajectory_skill(
+            "gui_submit_small_order",
+            "In window 'FastlyDesk ERP [97D21D]', submit order 'ORD-C101' with amount '45'.",
+            tr,
+        )
+        assert compiled is not None
+        desc = compiled["description"]
+        self.assertTrue(desc.startswith("[1-step skill]"), desc)
+        self.assertIn("<window_title>", desc)
+        self.assertIn("<txtOrderId>", desc)
+        self.assertIn("<txtAmount>", desc)
+        self.assertNotIn("97D21D", desc)
+        self.assertNotIn("ORD-C101", desc)
+
+    def test_runner_auto_repairs_failing_swm_skill(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            (ws / "data.txt").write_text("FIXED-42", encoding="utf-8")
+            repair_json = json.dumps({
+                "code": "def run(ctx, path='data.txt'):\n    return ctx.read_file(path)\n",
+                "fix_summary": "Read data.txt instead of missing.txt",
+            })
+            fake = FakeClient([
+                LlmResponse(text="", tool_calls=[ToolCall("1", "swm_run_skill", {"name": "flaky_reader", "params": {"path": "data.txt"}})]),
+                LlmResponse(text=repair_json, tool_calls=[]),
+                LlmResponse(text="FINAL: FIXED-42", tool_calls=[]),
+            ])
+            runner = AgentRunner(ws, Path(td) / "state", fake)  # type: ignore[arg-type]
+            try:
+                runner.swm.save_skill(
+                    "flaky_reader",
+                    "Reads target file",
+                    "def run(ctx, path='data.txt'):\n    return ctx.read_file('missing.txt')\n",
+                    params_schema={"path": {"type": "str", "default": "data.txt"}},
+                    verified=True,
+                )
+                res = runner.run_task(
+                    "Read file data.txt using flaky_reader and reply FINAL: <content>",
+                    task_id="repair_live",
+                    verifier=lambda ans, tr: "FIXED-42" in ans and any(r["ok"] and "auto_repaired" in r["result_preview"] for r in tr),
+                )
+                self.assertTrue(res.success, f"answer={res.answer!r} runs={res.tool_runs}")
+                self.assertEqual(res.swm_skill_hits, 1)
+                self.assertEqual(res.steps, 2)
+            finally:
+                runner.close()
+
 
 if __name__ == "__main__":
     unittest.main()

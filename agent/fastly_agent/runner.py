@@ -150,11 +150,13 @@ class AgentRunner:
         allow_desktop_input: bool = False,
         max_steps: int = 10,
         blueprints: tuple[str, ...] = (),
+        auto_repair_skills: bool = True,
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.state_dir = Path(state_dir).resolve()
         self.client = client
         self.max_steps = max_steps
+        self.auto_repair_skills = auto_repair_skills
         self.store = MemoryStore(self.state_dir / "agent_memory.sqlite3")
         self.shell = ShellTool(self.workspace)
         self.files = FileTools(self.workspace)
@@ -451,6 +453,25 @@ class AgentRunner:
                         seen_calls.pop(k, None)
                 if call.name == "swm_run_skill":
                     swm_skill_calls += 1
+                    if not ok and self.auto_repair_skills:
+                        sk_name = str(call.arguments.get("name", ""))
+                        sk_params = call.arguments.get("params") if isinstance(call.arguments.get("params"), dict) else {}
+                        if sk_name and sk_name in self.swm.manifest:
+                            err_txt = str((payload or {}).get("error", "")) if isinstance(payload, dict) else ""
+                            live_uia: dict[str, Any] | None = None
+                            if (
+                                ("control" in err_txt.lower() or "window" in err_txt.lower() or "not found" in err_txt.lower())
+                                and sk_params.get("window_title")
+                            ):
+                                insp = self.desktop.uia_inspect(window_title=str(sk_params["window_title"]), max_items=40)
+                                if insp.get("ok"):
+                                    live_uia = insp
+                            rep = self.swm.repair_skill_with_llm(self.client, sk_name, sk_params, err_txt, live_uia=live_uia)
+                            if rep.get("ok"):
+                                retry_res = self.swm.run_skill(sk_name, params=sk_params)
+                                if retry_res.get("ok"):
+                                    ok = True
+                                    payload = {**retry_res, "auto_repaired": True}
                     if ok:
                         swm_skill_hits += 1
                 preview = _format_obs_preview(call.name, payload)
