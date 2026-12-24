@@ -213,12 +213,21 @@ class MemoryStore:
         self.conn.commit()
         return dict(self.conn.execute("SELECT * FROM anti_patterns WHERE id=?", (aid,)).fetchone())
 
-    def search_skills(self, query: str, limit: int = 5, include_demoted: bool = False) -> list[dict[str, Any]]:
+    def search_skills(
+        self,
+        query: str,
+        limit: int = 5,
+        include_demoted: bool = False,
+        task_id: str = "",
+    ) -> list[dict[str, Any]]:
         status_clause = "" if include_demoted else "AND s.status != 'demoted'"
+        expanded_q = f"{task_id} {query}".strip()
         if self._fts_ok:
-            q_toks = [t for t in TOKEN_RE.findall(query) if len(t) >= 2]
+            q_toks = [t for t in TOKEN_RE.findall(expanded_q) if len(t) >= 2]
             if q_toks:
-                fts_q = " OR ".join(f'"{t}"' for t in q_toks[:12])
+                # Deduplicate preserving order so FTS query stays tight and relevant
+                uniq_toks = list(dict.fromkeys(t.lower() for t in q_toks))[:16]
+                fts_q = " OR ".join(f'"{t}"' for t in uniq_toks)
                 try:
                     rows = self.conn.execute(
                         f"""
@@ -236,19 +245,21 @@ class MemoryStore:
                 except sqlite3.OperationalError:
                     pass
 
-        q_set = _tokenize(query)
+        q_set = _tokenize(expanded_q)
+        fam = task_id.split("_")[0].lower() if task_id else ""
         rows = self.conn.execute(
             f"SELECT * FROM skills s WHERE 1=1 {status_clause} ORDER BY success_count DESC, updated_ts DESC"
         ).fetchall()
         scored: list[tuple[float, dict[str, Any]]] = []
         for r in rows:
             d = dict(r)
-            doc_set = _tokenize(f"{d['title']} {d['tags']} {d['procedure']}")
+            doc_set = _tokenize(f"{d['slug']} {d['title']} {d['tags']} {d['procedure']}")
             overlap = len(q_set & doc_set)
-            if overlap == 0 and q_set:
+            fam_boost = 2.0 if (fam and str(d["slug"]).lower().startswith(f"task-{fam}")) else 0.0
+            if overlap == 0 and fam_boost == 0.0 and q_set:
                 continue
             status_boost = {"core": 2.0, "verified": 1.0, "candidate": 0.2, "demoted": -2.0}.get(d["status"], 0.0)
-            scored.append((overlap + status_boost + 0.1 * d["success_count"], d))
+            scored.append((overlap + fam_boost + status_boost + 0.1 * d["success_count"], d))
         scored.sort(key=lambda x: x[0], reverse=True)
         return [d for _, d in scored[:limit]]
 

@@ -39,6 +39,7 @@ class LearningEngine:
         tool_runs: list[dict[str, Any]],
         applied_skill_slugs: list[str] | None = None,
         note: str = "",
+        failed_checks: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Distill deterministic verified skills and anti-patterns from a completed episode."""
         promoted: list[str] = []
@@ -73,6 +74,18 @@ class LearningEngine:
                 self.store.upsert_anti_pattern(ap_slug, f"{tool}: {err}", avoid)
                 pits.append(ap_slug)
 
+        # Record independent-verifier failure anti-patterns (never save failed episodes as skills!).
+        if not success and failed_checks:
+            for fc in failed_checks[:3]:
+                if not isinstance(fc, dict):
+                    continue
+                cname = str(fc.get("check", "check"))
+                detail = str(fc.get("detail", ""))[:100]
+                ap_slug = _slugify(f"verify-{cname}")
+                avoid = f"Verify '{cname}' live on disk/UI before replying FINAL."
+                self.store.upsert_anti_pattern(ap_slug, f"verifier:{cname} ({detail})", avoid)
+                pits.append(ap_slug)
+
         # Extract a reusable procedural skill when an episode succeeds cleanly.
         if success and tool_runs:
             ok_seq = [f"{tr['tool_name']}" for tr in tool_runs if tr.get("ok")]
@@ -93,6 +106,7 @@ class LearningEngine:
                 goal=goal,
                 success=success,
                 tool_runs=tool_runs,
+                failed_checks=failed_checks,
             )
 
         digest = self.rebuild_digest()

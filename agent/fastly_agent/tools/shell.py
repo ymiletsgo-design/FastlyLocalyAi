@@ -29,10 +29,17 @@ class ShellResult:
 
 
 class ShellTool:
-    def __init__(self, cwd: Path, timeout: float = 30.0, max_chars: int = 12000) -> None:
+    def __init__(
+        self,
+        cwd: Path,
+        timeout: float = 30.0,
+        max_chars: int = 12000,
+        session_policy: object | None = None,
+    ) -> None:
         self.cwd = Path(cwd).resolve()
         self.timeout = timeout
         self.max_chars = max_chars
+        self.session_policy = session_policy
 
     @staticmethod
     def is_blocked(command: str) -> str | None:
@@ -45,22 +52,55 @@ class ShellTool:
         reason = self.is_blocked(command)
         if reason:
             return ShellResult(ok=False, returncode=-1, stdout="", stderr=reason, blocked=True)
+        if self.session_policy is not None and hasattr(self.session_policy, "check_command_allowed"):
+            ok_pol, pol_msg = self.session_policy.check_command_allowed(command)
+            if not ok_pol:
+                return ShellResult(ok=False, returncode=-1, stdout="", stderr=str(pol_msg), blocked=True)
+        eff_timeout = float(timeout or self.timeout)
+        create_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        proc: subprocess.Popen[str] | None = None
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
                 cwd=str(self.cwd),
-                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=timeout or self.timeout,
+                creationflags=create_flags,
             )
-            out = proc.stdout[: self.max_chars]
-            err = proc.stderr[: self.max_chars]
-            if len(proc.stdout) > self.max_chars:
-                out += f"\n...[truncated {len(proc.stdout) - self.max_chars} chars]"
-            if len(proc.stderr) > self.max_chars:
-                err += f"\n...[truncated {len(proc.stderr) - self.max_chars} chars]"
-            return ShellResult(ok=(proc.returncode == 0), returncode=proc.returncode, stdout=out, stderr=err)
+            stdout_raw, stderr_raw = proc.communicate(timeout=eff_timeout)
+            out = (stdout_raw or "")[: self.max_chars]
+            err = (stderr_raw or "")[: self.max_chars]
+            if stdout_raw and len(stdout_raw) > self.max_chars:
+                out += f"\n...[truncated {len(stdout_raw) - self.max_chars} chars]"
+            if stderr_raw and len(stderr_raw) > self.max_chars:
+                err += f"\n...[truncated {len(stderr_raw) - self.max_chars} chars]"
+            return ShellResult(ok=(proc.returncode == 0), returncode=int(proc.returncode or 0), stdout=out, stderr=err)
         except subprocess.TimeoutExpired:
-            return ShellResult(ok=False, returncode=-2, stdout="", stderr=f"Command timed out after {timeout or self.timeout}s")
+            if proc is not None:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5.0,
+                    )
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                for stream in (proc.stdout, proc.stderr):
+                    try:
+                        if stream is not None:
+                            stream.close()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+            return ShellResult(ok=False, returncode=-2, stdout="", stderr=f"Command timed out after {eff_timeout}s")

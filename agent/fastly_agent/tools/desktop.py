@@ -190,17 +190,126 @@ def _clean_control_query(query: str) -> str:
 
 
 class DesktopTools:
-    """Native Windows 11 desktop perception, UIA semantic control access, and safe SendInput actuation."""
+    """Native Windows 11 desktop perception, UIA semantic control access, hybrid CV/OCR, and safe SendInput actuation."""
 
-    def __init__(self, screenshot_dir: Path, allow_input: bool = False) -> None:
+    def __init__(
+        self,
+        screenshot_dir: Path,
+        allow_input: bool = False,
+        session_policy: Any | None = None,
+        use_persistent_uia: bool = True,
+    ) -> None:
         self.screenshot_dir = Path(screenshot_dir).resolve()
         self.allow_input = allow_input
+        self.session_policy = session_policy
+        self.use_persistent_uia = use_persistent_uia
+        self._uia_worker: Any | None = None
+        self._perceptor: Any | None = None
+        self._cdp_bridge: Any | None = None
+        if sys.platform == "win32":
+            try:
+                from ..perception.dpi import ensure_per_monitor_dpi_v2
+                ensure_per_monitor_dpi_v2()
+            except Exception:
+                pass
+
+    def register_browser_cdp(self, title_substr: str, cdp_port: int) -> None:
+        """Register an isolated loopback CDP port for an authorized browser window."""
+        if self._cdp_bridge is None:
+            from ..perception.cdp_bridge import CdpBrowserBridge
+            self._cdp_bridge = CdpBrowserBridge()
+        self._cdp_bridge.register(title_substr, int(cdp_port))
+
+    def _get_uia_worker(self) -> Any | None:
+        if not self.use_persistent_uia or sys.platform != "win32":
+            return None
+        if self._uia_worker is None:
+            from ..perception.uia_worker import PersistentUiaWorker
+            self._uia_worker = PersistentUiaWorker()
+        return self._uia_worker
+
+    def _get_perceptor(self) -> Any:
+        if self._perceptor is None:
+            from ..perception.hybrid import HybridPerceptor
+            self._perceptor = HybridPerceptor(target_fps=25.0, capture_backend="print_window")
+        return self._perceptor
+
+    def perception_metrics(self) -> dict[str, Any]:
+        if self._perceptor is None:
+            return {"capture_fps": 0.0, "vision_fps": 0.0, "cv_calls": 0, "ocr_calls": 0, "frames_dropped": 0}
+        return self._perceptor.metrics()
+
+    def close(self) -> None:
+        if self._uia_worker is not None:
+            try:
+                self._uia_worker.close()
+            except Exception:
+                pass
+            self._uia_worker = None
+        if self._perceptor is not None:
+            try:
+                self._perceptor.close()
+            except Exception:
+                pass
+            self._perceptor = None
+
+    def release_all_keys(self) -> dict[str, Any]:
+        """Release all modifier keys and mouse buttons unconditionally (safety / stop / finally)."""
+        if sys.platform != "win32":
+            return {"ok": True, "released": 0}
+        vks = (0x11, 0xA2, 0xA3, 0x10, 0xA0, 0xA1, 0x12, 0xA4, 0xA5, 0x5B, 0x5C)
+        inputs: list[_INPUT] = [_key_vk_input(vk, True) for vk in vks]
+        inputs.extend([
+            _mouse_input(MOUSEEVENTF_LEFTUP),
+            _mouse_input(MOUSEEVENTF_RIGHTUP),
+            _mouse_input(MOUSEEVENTF_MIDDLEUP),
+        ])
+        sent = _send_inputs(inputs)
+        return {"ok": True, "released": sent}
+
+    def _check_policy_for_window(self, title: str, hwnd: int = 0, for_input: bool = True) -> dict[str, Any] | None:
+        if self.session_policy is None:
+            return None
+        pid = 0
+        eff_title = title or ""
+        if hwnd and sys.platform == "win32":
+            try:
+                from ..perception.dpi import get_window_pid, get_window_title
+                pid = get_window_pid(hwnd)
+                if not eff_title:
+                    eff_title = get_window_title(hwnd)
+            except Exception:
+                pass
+        ok_pol, reason = self.session_policy.check_window_allowed(eff_title, pid=pid, for_input=for_input)
+        if not ok_pol:
+            if for_input:
+                self.release_all_keys()
+            return {"ok": False, "guarded": True, "error": reason}
+        return None
+
+    def _resolve_window_hwnd(self, title_query: str = "") -> tuple[int, str]:
+        if sys.platform != "win32":
+            return 0, ""
+        q = (title_query or "").strip().lower()
+        if not q:
+            fg = self.active_window()
+            return int(fg.get("hwnd", 0)), str(fg.get("title", ""))
+        wins = self.list_windows()
+        if not wins.get("ok"):
+            return 0, ""
+        match = next((w for w in wins["windows"] if q in str(w.get("title", "")).lower()), None)
+        if not match:
+            return 0, ""
+        return int(match["hwnd"]), str(match["title"])
 
     def _guard_input(self) -> dict[str, Any] | None:
         if not self.allow_input:
             return {"ok": False, "error": "Desktop input disabled (enable with allow_input=True / --allow-desktop-input)"}
         if sys.platform != "win32":
             return {"ok": False, "error": "Windows only"}
+        if self.session_policy is not None and self.session_policy.is_stopped():
+            self.release_all_keys()
+            return {"ok": False, "guarded": True, "error": "Emergency stop is active"}
         return None
 
     @staticmethod
@@ -288,6 +397,29 @@ class DesktopTools:
         if sys.platform != "win32":
             return {"ok": False, "error": "Windows only"}
         cap = max(1, min(int(max_items), 120))
+        hwnd_chk, resolved_t = self._resolve_window_hwnd(window_title)
+        if window_title or hwnd_chk:
+            pol_err = self._check_policy_for_window(resolved_t or window_title, hwnd=hwnd_chk, for_input=False)
+            if pol_err:
+                return pol_err
+        worker = self._get_uia_worker()
+        if worker is not None:
+            try:
+                fg_hwnd = 0 if window_title else int(self.active_window().get("hwnd", 0))
+                res_w = worker.call({"op": "inspect", "window_title": window_title or "", "fg_hwnd": fg_hwnd, "max_items": cap})
+                if isinstance(res_w, dict):
+                    els = res_w.get("elements") or []
+                    if (
+                        self._cdp_bridge is not None
+                        and self._cdp_bridge.match_port(str(res_w.get("window_title") or window_title))
+                        and len(els) <= 6
+                    ):
+                        cdp_res = self._cdp_bridge.inspect_page(str(res_w.get("window_title") or window_title), max_items=cap)
+                        if cdp_res.get("ok") and cdp_res.get("elements"):
+                            return cdp_res
+                    return res_w
+            except Exception:
+                pass
         title_filter = (window_title or "").replace("'", "''")
         fg_hwnd = 0
         if not title_filter:
@@ -407,6 +539,36 @@ class DesktopTools:
         q = _clean_control_query(query)
         if not q:
             return {"ok": False, "error": "query is required"}
+
+        hwnd_chk, resolved_t = self._resolve_window_hwnd(window_title)
+        pol_err = self._check_policy_for_window(resolved_t or window_title, hwnd=hwnd_chk, for_input=(act != "read"))
+        if pol_err:
+            return pol_err
+
+        worker = self._get_uia_worker()
+        if worker is not None:
+            try:
+                fg_hwnd = 0 if window_title else int(self.active_window().get("hwnd", 0))
+                res_w = worker.call({
+                    "op": "action",
+                    "window_title": window_title or "",
+                    "fg_hwnd": fg_hwnd,
+                    "query": q,
+                    "action": act,
+                    "value": str(value or ""),
+                })
+                if isinstance(res_w, dict):
+                    if (
+                        not res_w.get("ok")
+                        and self._cdp_bridge is not None
+                        and self._cdp_bridge.match_port(str(res_w.get("window_title") or window_title))
+                    ):
+                        cdp_act = self._cdp_bridge.act_on_page(str(res_w.get("window_title") or window_title), q, action=act, value=str(value or ""))
+                        if isinstance(cdp_act, dict):
+                            return cdp_act
+                    return res_w
+            except Exception:
+                pass
 
         title_filter = (window_title or "").replace("'", "''")
         q_ps = q.replace("'", "''")
@@ -618,8 +780,11 @@ class DesktopTools:
         match = next((w for w in wins["windows"] if q in str(w.get("title", "")).lower()), None)
         if not match:
             return {"ok": False, "error": f"window not found matching: {title_query}"}
-        user32 = ctypes.windll.user32
         hwnd = int(match["hwnd"])
+        pol_err = self._check_policy_for_window(str(match["title"]), hwnd=hwnd, for_input=True)
+        if pol_err:
+            return pol_err
+        user32 = ctypes.windll.user32
         user32.ShowWindow(hwnd, SW_RESTORE)
         user32.SetForegroundWindow(hwnd)
         time.sleep(0.08)
@@ -641,7 +806,7 @@ class DesktopTools:
         ctypes.windll.user32.SetCursorPos(cx, cy)
         return {"ok": True, "x": cx, "y": cy}
 
-    def click(self, x: int, y: int, button: str = "left", clicks: int = 1) -> dict[str, Any]:
+    def click(self, x: int, y: int, button: str = "left", clicks: int = 1, _verified_hwnd: int = 0) -> dict[str, Any]:
         guard = self._guard_input()
         if guard:
             return guard
@@ -654,17 +819,63 @@ class DesktopTools:
             btn = "left"
             down_f, up_f = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
         n_clicks = max(1, min(int(clicks), 3))
+        if self.session_policy is not None:
+            fg = self.active_window()
+            fg_hwnd = int(fg.get("hwnd", 0))
+            if _verified_hwnd and fg_hwnd in (0, _verified_hwnd):
+                pass
+            else:
+                pol_err = self._check_policy_for_window(str(fg.get("title", "")), hwnd=fg_hwnd, for_input=True)
+                if pol_err:
+                    return pol_err
         pos = self.move_mouse(x, y)
-        if not pos.get("ok"):
-            return pos
+        cx_out = int(pos["x"]) if pos.get("ok") else int(x)
+        cy_out = int(pos["y"]) if pos.get("ok") else int(y)
         inputs: list[_INPUT] = []
         for _ in range(n_clicks):
             inputs.append(_mouse_input(down_f))
             inputs.append(_mouse_input(up_f))
         sent = _send_inputs(inputs)
-        if sent != len(inputs):
-            return {"ok": False, "error": f"SendInput sent {sent}/{len(inputs)} mouse events"}
-        return {"ok": True, "x": pos["x"], "y": pos["y"], "button": btn, "clicks": n_clicks}
+        if sent == len(inputs):
+            return {"ok": True, "x": cx_out, "y": cy_out, "button": btn, "clicks": n_clicks, "delivery": "send_input"}
+        if sent == 0 and _verified_hwnd and sys.platform == "win32":
+            # Window-scoped fallback for non-interactive runner shells on explicitly authorized HWND only.
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+            u32.ScreenToClient.restype = wintypes.BOOL
+            u32.ChildWindowFromPointEx.argtypes = [wintypes.HWND, wintypes.POINT, wintypes.UINT]
+            u32.ChildWindowFromPointEx.restype = wintypes.HWND
+            u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            u32.PostMessageW.restype = wintypes.BOOL
+
+            target_h = int(_verified_hwnd)
+            pt = wintypes.POINT(int(x), int(y))
+            u32.ScreenToClient(target_h, ctypes.byref(pt))
+            for _ in range(4):
+                ch = u32.ChildWindowFromPointEx(target_h, pt, 0)
+                if not ch or int(ch) == target_h:
+                    break
+                target_h = int(ch)
+                pt = wintypes.POINT(int(x), int(y))
+                u32.ScreenToClient(target_h, ctypes.byref(pt))
+
+            lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+            if btn == "right":
+                m_down, m_up, mk = 0x0204, 0x0205, 0x0002
+            elif btn == "middle":
+                m_down, m_up, mk = 0x0207, 0x0208, 0x0010
+            else:
+                m_down, m_up, mk = 0x0201, 0x0202, 0x0001
+            u32.PostMessageW(target_h, 0x0200, 0, lp)  # WM_MOUSEMOVE
+            ok_all = True
+            for _ in range(n_clicks):
+                ok_d = bool(u32.PostMessageW(target_h, m_down, mk, lp))
+                time.sleep(0.02)
+                ok_u = bool(u32.PostMessageW(target_h, m_up, 0, lp))
+                ok_all = ok_all and ok_d and ok_u
+            if ok_all:
+                return {"ok": True, "x": int(x), "y": int(y), "button": btn, "clicks": n_clicks, "delivery": "post_message"}
+        return {"ok": False, "error": f"SendInput sent {sent}/{len(inputs)} mouse events"}
 
     def click_control(
         self,
@@ -738,6 +949,11 @@ class DesktopTools:
         guard = self._guard_input()
         if guard:
             return guard
+        if self.session_policy is not None:
+            fg = self.active_window()
+            pol_err = self._check_policy_for_window(str(fg.get("title", "")), hwnd=int(fg.get("hwnd", 0)), for_input=True)
+            if pol_err:
+                return pol_err
         s = str(text or "")
         delay = max(0.0, min(float(interval_ms) / 1000.0, 0.2))
         typed = 0
@@ -766,6 +982,11 @@ class DesktopTools:
         guard = self._guard_input()
         if guard:
             return guard
+        if self.session_policy is not None:
+            fg = self.active_window()
+            pol_err = self._check_policy_for_window(str(fg.get("title", "")), hwnd=int(fg.get("hwnd", 0)), for_input=True)
+            if pol_err:
+                return pol_err
         try:
             vks = self.parse_hotkey(keys)
         except ValueError as exc:
@@ -831,3 +1052,161 @@ class DesktopTools:
         dur = max(0.05, min(float(seconds), 5.0))
         time.sleep(dur)
         return {"ok": True, "slept_s": dur}
+
+    def observe_hybrid(self, window_title: str = "", mode: str = "hybrid", lang: str = "en-US") -> dict[str, Any]:
+        """Unified observation combining UIA tree + native WinRT OCR + OpenCV visual object detector."""
+        if sys.platform != "win32":
+            return {"ok": False, "error": "Windows only"}
+        hwnd, title = self._resolve_window_hwnd(window_title)
+        if not hwnd:
+            return {"ok": False, "error": f"window not found matching: {window_title}"}
+        pol_err = self._check_policy_for_window(title, hwnd=hwnd, for_input=False)
+        if pol_err:
+            return pol_err
+
+        out: dict[str, Any] = {
+            "ok": True,
+            "mode": mode,
+            "window_title": title,
+            "hwnd": hwnd,
+            "capture_fps": 0.0,
+            "vision_fps": 0.0,
+            "frame_id": 0,
+            "monotonic_ts": time.monotonic(),
+            "uia": None,
+            "visual_summary": "",
+            "cv_objects": [],
+            "ocr_lines": [],
+        }
+        if mode != "visual_ocr_only":
+            out["uia"] = self.uia_inspect(window_title=title, max_items=60)
+        if mode != "uia_only":
+            perc = self._get_perceptor()
+            vis = perc.analyze_window(hwnd, run_ocr=True, lang=lang)
+            if vis.get("ok"):
+                out["frame_id"] = vis["frame_id"]
+                out["monotonic_ts"] = vis["monotonic_ts"]
+                out["capture_fps"] = vis["capture_fps"]
+                out["vision_fps"] = vis["vision_fps"]
+                out["rect"] = vis["rect"]
+                out["dpi"] = vis["dpi"]
+                out["visual_summary"] = vis["summary"]
+                out["cv_objects"] = (vis.get("cv") or {}).get("objects", [])[:20]
+                out["ocr_lines"] = ((vis.get("ocr") or {}).get("lines") or [])[:25]
+            else:
+                out["visual_error"] = vis.get("error", "visual capture failed")
+        return out
+
+    def visual_click(
+        self,
+        window_title: str,
+        color: str = "",
+        shape: str = "",
+        text: str = "",
+        target_index: int = 0,
+        moving: bool = False,
+        button: str = "left",
+        clicks: int = 1,
+    ) -> dict[str, Any]:
+        """Locate a non-UIA visual target on a fresh frame (with optional motion lead) and click safely."""
+        guard = self._guard_input()
+        if guard:
+            return guard
+        hwnd, title = self._resolve_window_hwnd(window_title)
+        if not hwnd:
+            return {"ok": False, "error": f"window not found matching: {window_title}"}
+        pol_err = self._check_policy_for_window(title, hwnd=hwnd, for_input=True)
+        if pol_err:
+            return pol_err
+        foc = self.focus_window(title)
+        if not foc.get("ok"):
+            return foc
+        perc = self._get_perceptor()
+        loc = perc.locate_target(
+            hwnd,
+            color=color,
+            shape=shape,
+            text=text,
+            target_index=target_index,
+            moving=moving,
+            max_age_ms=400.0,
+        )
+        if not loc.get("ok"):
+            return loc
+        cx, cy = int(loc["center_screen"][0]), int(loc["center_screen"][1])
+        fg = self.active_window()
+        fg_hwnd = int(fg.get("hwnd", 0))
+        if fg_hwnd != 0 and fg_hwnd != hwnd:
+            self.release_all_keys()
+            return {"ok": False, "error": f"focus lost before visual click (fg={fg.get('title', '')})"}
+        clk = self.click(cx, cy, button=button, clicks=clicks, _verified_hwnd=hwnd)
+        f2a_ms = round((time.monotonic() - float(loc["monotonic_ts"])) * 1000.0, 1)
+        if not clk.get("ok"):
+            self.release_all_keys()
+            return clk
+        time.sleep(0.06)
+        pm = perc.metrics()
+        return {
+            "ok": True,
+            "source": loc.get("source", "opencv_cv"),
+            "window_title": title,
+            "x": clk["x"],
+            "y": clk["y"],
+            "frame_id": loc.get("frame_id", 0),
+            "frame_to_action_ms": f2a_ms,
+            "capture_fps": pm["capture_fps"],
+            "vision_fps": pm["vision_fps"],
+            "target": loc.get("target"),
+        }
+
+    def wait_visual_change(
+        self,
+        window_title: str,
+        wait_for_color: str = "",
+        wait_for_text: str = "",
+        timeout_s: float = 5.0,
+        click_on_match: bool = True,
+    ) -> dict[str, Any]:
+        """Bounded poll waiting for a dynamic visual state/panel; optionally clicks immediately on fresh match."""
+        if sys.platform != "win32":
+            return {"ok": False, "error": "Windows only"}
+        hwnd, title = self._resolve_window_hwnd(window_title)
+        if not hwnd:
+            return {"ok": False, "error": f"window not found matching: {window_title}"}
+        pol_err = self._check_policy_for_window(title, hwnd=hwnd, for_input=click_on_match)
+        if pol_err:
+            return pol_err
+        if click_on_match:
+            guard = self._guard_input()
+            if guard:
+                return guard
+            self.focus_window(title)
+        perc = self._get_perceptor()
+        hit = perc.wait_visual_change(
+            hwnd,
+            wait_for_color=wait_for_color,
+            wait_for_text=wait_for_text,
+            timeout_s=timeout_s,
+        )
+        if not hit.get("ok"):
+            return hit
+        clicked = False
+        cx, cy = int(hit["center_screen"][0]), int(hit["center_screen"][1])
+        if click_on_match:
+            clk = self.click(cx, cy, button="left", clicks=1, _verified_hwnd=hwnd)
+            clicked = bool(clk.get("ok"))
+        f2a_ms = round((time.monotonic() - float(hit["monotonic_ts"])) * 1000.0, 1)
+        pm = perc.metrics()
+        return {
+            "ok": True if (not click_on_match or clicked) else False,
+            "source": hit.get("source", "opencv_cv"),
+            "window_title": title,
+            "clicked": clicked,
+            "x": cx,
+            "y": cy,
+            "frame_id": hit.get("frame_id", 0),
+            "frame_to_action_ms": f2a_ms,
+            "capture_fps": pm["capture_fps"],
+            "vision_fps": pm["vision_fps"],
+            "target": hit.get("target"),
+        }

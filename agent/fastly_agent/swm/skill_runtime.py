@@ -187,31 +187,51 @@ def _build_safe_builtins() -> dict[str, Any]:
 class SkillContext:
     """Workspace-scoped capability bridge exposed as `ctx` inside SWM Python skills."""
 
-    def __init__(self, files: FileTools, shell: ShellTool, desktop: DesktopTools) -> None:
+    def __init__(
+        self,
+        files: FileTools,
+        shell: ShellTool,
+        desktop: DesktopTools,
+        allowed_tools: frozenset[str] | None = None,
+    ) -> None:
         self._files = files
         self._shell = shell
         self._desktop = desktop
+        self._allowed_tools = allowed_tools
+
+    def _deny(self, tool_name: str) -> dict[str, Any] | None:
+        if self._allowed_tools is not None and tool_name not in self._allowed_tools:
+            return {"ok": False, "guarded": True, "error": f"SWM skill denied tool '{tool_name}' outside session permissions"}
+        return None
 
     @property
     def workspace(self) -> str:
         return str(self._files.root)
 
     def read_file(self, path: str, start_line: int = 1, end_line: int | None = None) -> dict[str, Any]:
-        return self._files.read_file(path, start_line=start_line, end_line=end_line)
+        d = self._deny("file_read")
+        return d if d else self._files.read_file(path, start_line=start_line, end_line=end_line)
 
     def write_file(self, path: str, content: str) -> dict[str, Any]:
-        return self._files.write_file(path, content)
+        d = self._deny("file_write")
+        return d if d else self._files.write_file(path, content)
 
     def replace_text(self, path: str, old: str, new: str) -> dict[str, Any]:
-        return self._files.replace_text(path, old, new)
+        d = self._deny("file_replace")
+        return d if d else self._files.replace_text(path, old, new)
 
     def list_dir(self, path: str = ".") -> dict[str, Any]:
-        return self._files.list_dir(path)
+        d = self._deny("dir_list")
+        return d if d else self._files.list_dir(path)
 
     def search_text(self, query: str, path: str = ".") -> dict[str, Any]:
-        return self._files.search_text(query, path)
+        d = self._deny("file_search")
+        return d if d else self._files.search_text(query, path)
 
     def shell(self, command: str) -> dict[str, Any]:
+        d = self._deny("shell_run")
+        if d:
+            return d
         r = self._shell.run(command)
         return {
             "ok": r.ok,
@@ -222,16 +242,20 @@ class SkillContext:
         }
 
     def screen_size(self) -> dict[str, Any]:
-        return self._desktop.screen_size()
+        d = self._deny("desktop_screen_size")
+        return d if d else self._desktop.screen_size()
 
     def list_windows(self) -> dict[str, Any]:
-        return self._desktop.list_windows()
+        d = self._deny("desktop_windows")
+        return d if d else self._desktop.list_windows()
 
     def active_window(self) -> dict[str, Any]:
-        return self._desktop.active_window()
+        d = self._deny("desktop_active_window")
+        return d if d else self._desktop.active_window()
 
     def uia_inspect(self, window_title: str = "", max_items: int = 60) -> dict[str, Any]:
-        return self._desktop.uia_inspect(window_title=window_title, max_items=max_items)
+        d = self._deny("desktop_uia_inspect")
+        return d if d else self._desktop.uia_inspect(window_title=window_title, max_items=max_items)
 
     def uia_action(
         self,
@@ -240,31 +264,40 @@ class SkillContext:
         action: str = "invoke",
         value: str = "",
     ) -> dict[str, Any]:
-        return self._desktop.uia_action(window_title=window_title, query=query, action=action, value=value)
+        d = self._deny("desktop_uia_action")
+        return d if d else self._desktop.uia_action(window_title=window_title, query=query, action=action, value=value)
 
     def wait_for_window(self, title_query: str, timeout_s: float = 5.0) -> dict[str, Any]:
-        return self._desktop.wait_for_window(title_query, timeout_s=timeout_s)
+        d = self._deny("desktop_wait_for_window")
+        return d if d else self._desktop.wait_for_window(title_query, timeout_s=timeout_s)
 
     def wait_for_control(self, window_title: str, query: str, timeout_s: float = 5.0) -> dict[str, Any]:
-        return self._desktop.wait_for_control(window_title, query, timeout_s=timeout_s)
+        d = self._deny("desktop_wait_for_control")
+        return d if d else self._desktop.wait_for_control(window_title, query, timeout_s=timeout_s)
 
     def screenshot(self, filename: str = "screen.png") -> dict[str, Any]:
-        return self._desktop.screenshot(filename=filename)
+        d = self._deny("desktop_screenshot")
+        return d if d else self._desktop.screenshot(filename=filename)
 
     def clipboard_get(self) -> dict[str, Any]:
-        return self._desktop.clipboard_get()
+        d = self._deny("desktop_clipboard_get")
+        return d if d else self._desktop.clipboard_get()
 
     def clipboard_set(self, text: str) -> dict[str, Any]:
-        return self._desktop.clipboard_set(text)
+        d = self._deny("desktop_clipboard_set")
+        return d if d else self._desktop.clipboard_set(text)
 
     def focus_window(self, title_query: str) -> dict[str, Any]:
-        return self._desktop.focus_window(title_query)
+        d = self._deny("desktop_focus_window")
+        return d if d else self._desktop.focus_window(title_query)
 
     def move_mouse(self, x: int, y: int) -> dict[str, Any]:
-        return self._desktop.move_mouse(x, y)
+        d = self._deny("desktop_move")
+        return d if d else self._desktop.move_mouse(x, y)
 
     def click(self, x: int, y: int, button: str = "left", clicks: int = 1) -> dict[str, Any]:
-        return self._desktop.click(x, y, button=button, clicks=clicks)
+        d = self._deny("desktop_click")
+        return d if d else self._desktop.click(x, y, button=button, clicks=clicks)
 
     def click_control(
         self,
@@ -273,19 +306,24 @@ class SkillContext:
         button: str = "left",
         clicks: int = 1,
     ) -> dict[str, Any]:
-        return self._desktop.click_control(window_title, query, button=button, clicks=clicks)
+        d = self._deny("desktop_click_control")
+        return d if d else self._desktop.click_control(window_title, query, button=button, clicks=clicks)
 
     def scroll(self, delta: int, x: int | None = None, y: int | None = None) -> dict[str, Any]:
-        return self._desktop.scroll(delta, x=x, y=y)
+        d = self._deny("desktop_scroll")
+        return d if d else self._desktop.scroll(delta, x=x, y=y)
 
     def type_text(self, text: str, interval_ms: int = 0) -> dict[str, Any]:
-        return self._desktop.type_text(text, interval_ms=interval_ms)
+        d = self._deny("desktop_type")
+        return d if d else self._desktop.type_text(text, interval_ms=interval_ms)
 
     def hotkey(self, keys: str) -> dict[str, Any]:
-        return self._desktop.hotkey(keys)
+        d = self._deny("desktop_hotkey")
+        return d if d else self._desktop.hotkey(keys)
 
     def launch_app(self, target: str, args: list[str] | None = None) -> dict[str, Any]:
-        return self._desktop.launch_app(target, args=args)
+        d = self._deny("desktop_launch_app")
+        return d if d else self._desktop.launch_app(target, args=args)
 
     def wait(self, seconds: float = 0.5) -> dict[str, Any]:
         return self._desktop.wait(seconds)
@@ -319,12 +357,20 @@ class SkillContext:
 class SkillRuntime:
     """Stores, validates, and executes AST-sandboxed SWM Python skills."""
 
-    def __init__(self, skills_dir: Path, files: FileTools, shell: ShellTool, desktop: DesktopTools) -> None:
+    def __init__(
+        self,
+        skills_dir: Path,
+        files: FileTools,
+        shell: ShellTool,
+        desktop: DesktopTools,
+        allowed_tools: frozenset[str] | None = None,
+    ) -> None:
         self.skills_dir = Path(skills_dir)
         self.skills_dir.mkdir(parents=True, exist_ok=True)
         self._files = files
         self._shell = shell
         self._desktop = desktop
+        self._allowed_tools = allowed_tools
 
     def save_skill_code(self, slug: str, code: str) -> tuple[bool, str, str, Path | None]:
         norm = normalize_skill_slug(slug)
@@ -357,7 +403,7 @@ class SkillRuntime:
             fn = ns.get("run")
             if not callable(fn):
                 return {"ok": False, "skill": norm, "error": "Skill missing callable `run`"}
-            ctx = SkillContext(self._files, self._shell, self._desktop)
+            ctx = SkillContext(self._files, self._shell, self._desktop, allowed_tools=self._allowed_tools)
             out = fn(ctx, **(params or {}))
             if isinstance(out, dict):
                 if out.get("ok") is False:
@@ -482,6 +528,9 @@ def compile_trajectory_skill(
         elif tname == "file_write":
             p_val = str(args.get("path", ""))
             c_val = str(args.get("content", ""))
+            if len(c_val) > 400:
+                # Skip compiling huge literal file-generation blobs into reusable manifest skills
+                return None
             p_name = alloc_param("path", idx, p_val)
             c_name = alloc_param("content", idx, c_val)
             body_lines.append(f"    p{idx} = params.get({p_name!r}, {p_val!r})")
