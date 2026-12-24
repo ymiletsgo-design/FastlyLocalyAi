@@ -20,7 +20,13 @@ from pathlib import Path
 from typing import Any
 
 # Win32 constants
+SW_MAXIMIZE = 3
+SW_MINIMIZE = 6
 SW_RESTORE = 9
+WM_CLOSE = 0x0010
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 
@@ -31,6 +37,7 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
+MOUSEEVENTF_HWHEEL = 0x01000
 
 KEYEVENTF_KEYUP = 0x0002
 KEYEVENTF_UNICODE = 0x0004
@@ -206,6 +213,8 @@ class DesktopTools:
         self._uia_worker: Any | None = None
         self._perceptor: Any | None = None
         self._cdp_bridge: Any | None = None
+        self._held_vks: set[int] = set()
+        self._held_buttons: set[str] = set()
         if sys.platform == "win32":
             try:
                 from ..perception.dpi import ensure_per_monitor_dpi_v2
@@ -254,17 +263,21 @@ class DesktopTools:
             self._perceptor = None
 
     def release_all_keys(self) -> dict[str, Any]:
-        """Release all modifier keys and mouse buttons unconditionally (safety / stop / finally)."""
+        """Release all modifier keys, held custom keys, and mouse buttons unconditionally (safety / stop / finally)."""
         if sys.platform != "win32":
+            self._held_vks.clear()
+            self._held_buttons.clear()
             return {"ok": True, "released": 0}
-        vks = (0x11, 0xA2, 0xA3, 0x10, 0xA0, 0xA1, 0x12, 0xA4, 0xA5, 0x5B, 0x5C)
-        inputs: list[_INPUT] = [_key_vk_input(vk, True) for vk in vks]
+        vks = {0x11, 0xA2, 0xA3, 0x10, 0xA0, 0xA1, 0x12, 0xA4, 0xA5, 0x5B, 0x5C} | self._held_vks
+        inputs: list[_INPUT] = [_key_vk_input(vk, True) for vk in sorted(vks)]
         inputs.extend([
             _mouse_input(MOUSEEVENTF_LEFTUP),
             _mouse_input(MOUSEEVENTF_RIGHTUP),
             _mouse_input(MOUSEEVENTF_MIDDLEUP),
         ])
         sent = _send_inputs(inputs)
+        self._held_vks.clear()
+        self._held_buttons.clear()
         return {"ok": True, "released": sent}
 
     def _check_policy_for_window(self, title: str, hwnd: int = 0, for_input: bool = True) -> dict[str, Any] | None:
@@ -375,11 +388,13 @@ class DesktopTools:
             user32.GetWindowTextW(hwnd, buf, length + 1)
             rect = wintypes.RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(rect))
+            is_hung = bool(user32.IsHungAppWindow(hwnd))
             windows.append({
                 "hwnd": int(hwnd),
                 "title": buf.value[:160],
                 "bounds": [int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)],
                 "is_foreground": int(hwnd) == fg,
+                "is_hung": is_hung,
             })
             return len(windows) < 80
 
@@ -402,6 +417,27 @@ class DesktopTools:
             pol_err = self._check_policy_for_window(resolved_t or window_title, hwnd=hwnd_chk, for_input=False)
             if pol_err:
                 return pol_err
+        if hwnd_chk:
+            res_ptr = ctypes.c_size_t(0)
+            u32 = ctypes.windll.user32
+            hung = bool(u32.IsHungAppWindow(hwnd_chk)) or (
+                u32.SendMessageTimeoutW(hwnd_chk, 0x0000, 0, 0, 0x0002, 400, ctypes.byref(res_ptr)) == 0
+            )
+            if hung:
+                return {
+                    "ok": False,
+                    "is_hung": True,
+                    "hwnd": hwnd_chk,
+                    "window_title": resolved_t or window_title,
+                    "error": f"Window '{resolved_t or window_title}' is unresponsive (hung UI thread).",
+                }
+        if (
+            self._cdp_bridge is not None
+            and self._cdp_bridge.match_port(resolved_t or window_title)
+        ):
+            cdp_res = self._cdp_bridge.inspect_page(resolved_t or window_title, max_items=cap)
+            if cdp_res.get("ok") and cdp_res.get("elements"):
+                return cdp_res
         worker = self._get_uia_worker()
         if worker is not None:
             try:
@@ -544,6 +580,27 @@ class DesktopTools:
         pol_err = self._check_policy_for_window(resolved_t or window_title, hwnd=hwnd_chk, for_input=(act != "read"))
         if pol_err:
             return pol_err
+        if hwnd_chk and act != "read":
+            res_ptr = ctypes.c_size_t(0)
+            u32 = ctypes.windll.user32
+            if bool(u32.IsHungAppWindow(hwnd_chk)) or (
+                u32.SendMessageTimeoutW(hwnd_chk, 0x0000, 0, 0, 0x0002, 400, ctypes.byref(res_ptr)) == 0
+            ):
+                return {
+                    "ok": False,
+                    "is_hung": True,
+                    "hwnd": hwnd_chk,
+                    "window_title": resolved_t or window_title,
+                    "error": f"Window '{resolved_t or window_title}' is unresponsive (hung UI thread); action '{act}' was NOT executed.",
+                }
+        if (
+            self._cdp_bridge is not None
+            and act != "read"
+            and self._cdp_bridge.match_port(resolved_t or window_title)
+        ):
+            cdp_act = self._cdp_bridge.act_on_page(resolved_t or window_title, q, action=act, value=str(value or ""))
+            if isinstance(cdp_act, dict) and cdp_act.get("ok"):
+                return cdp_act
 
         worker = self._get_uia_worker()
         if worker is not None:
@@ -917,10 +974,24 @@ class DesktopTools:
         if target is None:
             return {"ok": False, "error": f"control not found matching: {query}", "window_title": insp.get("window_title", window_title)}
         wt = str(insp.get("window_title") or window_title)
+        v_hwnd = int(insp.get("hwnd", 0))
+        if not v_hwnd and wt:
+            v_hwnd, _ = self._resolve_window_hwnd(wt)
+        if button == "left" and int(clicks) == 1 and "Invoke" in (target.get("patterns") or []):
+            inv = self.uia_action(wt, target.get("automation_id") or query, action="invoke")
+            if inv.get("ok"):
+                return {
+                    "ok": True,
+                    "window_title": wt,
+                    "control": target,
+                    "delivery": "uia_invoke",
+                    "button": "left",
+                    "clicks": 1,
+                }
         if wt:
             self.focus_window(wt)
         cx, cy = target["center"]
-        clk = self.click(int(cx), int(cy), button=button, clicks=clicks)
+        clk = self.click(int(cx), int(cy), button=button, clicks=clicks, _verified_hwnd=v_hwnd)
         if not clk.get("ok"):
             return clk
         return {
@@ -933,16 +1004,303 @@ class DesktopTools:
             "clicks": clk["clicks"],
         }
 
-    def scroll(self, delta: int, x: int | None = None, y: int | None = None) -> dict[str, Any]:
+    def scroll(self, delta: int, x: int | None = None, y: int | None = None, _verified_hwnd: int = 0) -> dict[str, Any]:
         guard = self._guard_input()
         if guard:
             return guard
+        if self.session_policy is not None:
+            fg = self.active_window()
+            fg_hwnd = int(fg.get("hwnd", 0))
+            if not (_verified_hwnd and fg_hwnd in (0, _verified_hwnd)):
+                pol_err = self._check_policy_for_window(str(fg.get("title", "")), hwnd=fg_hwnd, for_input=True)
+                if pol_err:
+                    return pol_err
         if x is not None and y is not None:
             self.move_mouse(x, y)
         sent = _send_inputs([_mouse_input(MOUSEEVENTF_WHEEL, int(delta))])
+        if sent == 1:
+            return {"ok": True, "delta": int(delta), "delivery": "send_input"}
+        if sent == 0 and _verified_hwnd and sys.platform == "win32":
+            u32 = ctypes.windll.user32
+            wp = ((int(delta) & 0xFFFF) << 16)
+            px = int(x or 0) & 0xFFFF
+            py = int(y or 0) & 0xFFFF
+            lp = (py << 16) | px
+            if u32.PostMessageW(int(_verified_hwnd), 0x020A, wp, lp):
+                return {"ok": True, "delta": int(delta), "delivery": "post_message"}
+        return {"ok": False, "error": "SendInput failed for scroll"}
+
+    def scroll_horizontal(self, delta: int, x: int | None = None, y: int | None = None, _verified_hwnd: int = 0) -> dict[str, Any]:
+        """Horizontal mouse-wheel scroll (positive=right, negative=left)."""
+        guard = self._guard_input()
+        if guard:
+            return guard
+        if self.session_policy is not None:
+            fg = self.active_window()
+            fg_hwnd = int(fg.get("hwnd", 0))
+            if not (_verified_hwnd and fg_hwnd in (0, _verified_hwnd)):
+                pol_err = self._check_policy_for_window(str(fg.get("title", "")), hwnd=fg_hwnd, for_input=True)
+                if pol_err:
+                    return pol_err
+        if x is not None and y is not None:
+            self.move_mouse(x, y)
+        sent = _send_inputs([_mouse_input(MOUSEEVENTF_HWHEEL, int(delta))])
+        if sent == 1:
+            return {"ok": True, "delta": int(delta), "direction": "horizontal", "delivery": "send_input"}
+        if sent == 0 and _verified_hwnd and sys.platform == "win32":
+            u32 = ctypes.windll.user32
+            wp = ((int(delta) & 0xFFFF) << 16)
+            lp = ((int(y or 0) & 0xFFFF) << 16) | (int(x or 0) & 0xFFFF)
+            if u32.PostMessageW(int(_verified_hwnd), 0x020E, wp, lp):
+                return {"ok": True, "delta": int(delta), "direction": "horizontal", "delivery": "post_message"}
+        return {"ok": False, "error": "SendInput failed for horizontal scroll"}
+
+    def mouse_button(self, button: str = "left", action: str = "down") -> dict[str, Any]:
+        """Press and hold (`down`) or release (`up`) a mouse button; always tracked for emergency release."""
+        guard = self._guard_input()
+        if guard:
+            return guard
+        btn = (button or "left").strip().lower()
+        act = (action or "down").strip().lower()
+        if act not in ("down", "up"):
+            return {"ok": False, "error": f"invalid mouse action: {action} (use down or up)"}
+        mapping = {
+            "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        }
+        if btn not in mapping:
+            return {"ok": False, "error": f"invalid mouse button: {button}"}
+        if self.session_policy is not None and act == "down":
+            fg = self.active_window()
+            pol_err = self._check_policy_for_window(str(fg.get("title", "")), hwnd=int(fg.get("hwnd", 0)), for_input=True)
+            if pol_err:
+                return pol_err
+        flag = mapping[btn][0 if act == "down" else 1]
+        sent = _send_inputs([_mouse_input(flag)])
         if sent != 1:
-            return {"ok": False, "error": "SendInput failed for scroll"}
-        return {"ok": True, "delta": int(delta)}
+            return {"ok": False, "error": f"SendInput failed for mouse {btn} {act}"}
+        if act == "down":
+            self._held_buttons.add(btn)
+        else:
+            self._held_buttons.discard(btn)
+        return {"ok": True, "button": btn, "action": act, "held_buttons": sorted(self._held_buttons)}
+
+    def drag(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        button: str = "left",
+        duration_ms: int = 250,
+        steps: int = 16,
+        window_title: str = "",
+        _verified_hwnd: int = 0,
+    ) -> dict[str, Any]:
+        """Smooth press-drag-release trajectory from (x1, y1) to (x2, y2) with guaranteed button release."""
+        guard = self._guard_input()
+        if guard:
+            return guard
+        btn = (button or "left").strip().lower()
+        mapping = {
+            "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0x0201, 0x0202, 0x0001),
+            "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0x0204, 0x0205, 0x0002),
+            "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0x0207, 0x0208, 0x0010),
+        }
+        if btn not in mapping:
+            return {"ok": False, "error": f"invalid mouse button: {button}"}
+        down_f, up_f, wm_down, wm_up, mk = mapping[btn]
+        if window_title and not _verified_hwnd:
+            whwnd, wtitle = self._resolve_window_hwnd(window_title)
+            if whwnd:
+                pol_err = self._check_policy_for_window(wtitle, hwnd=whwnd, for_input=True)
+                if pol_err:
+                    return pol_err
+                _verified_hwnd = whwnd
+        if self.session_policy is not None:
+            fg = self.active_window()
+            fg_hwnd = int(fg.get("hwnd", 0))
+            if not (_verified_hwnd and fg_hwnd in (0, _verified_hwnd)):
+                pol_err = self._check_policy_for_window(str(fg.get("title", "")), hwnd=fg_hwnd, for_input=True)
+                if pol_err:
+                    return pol_err
+        n_steps = max(2, min(int(steps), 60))
+        dur_s = max(0.0, min(float(duration_ms) / 1000.0, 3.0))
+        step_sleep = dur_s / n_steps if n_steps else 0.0
+        p1 = self.move_mouse(int(x1), int(y1))
+        sx, sy = (int(p1["x"]), int(p1["y"])) if p1.get("ok") else (int(x1), int(y1))
+        sz = self.screen_size()
+        ex = max(0, min(int(x2), sz["width"] - 1))
+        ey = max(0, min(int(y2), sz["height"] - 1))
+
+        sent_down = _send_inputs([_mouse_input(down_f)])
+        if sent_down == 1:
+            self._held_buttons.add(btn)
+            try:
+                for i in range(1, n_steps + 1):
+                    t = i / n_steps
+                    # Smoothstep easing feels natural on sliders, kanban boards, and timelines.
+                    eased = t * t * (3.0 - 2.0 * t)
+                    nx = round(sx + (ex - sx) * eased)
+                    ny = round(sy + (ey - sy) * eased)
+                    ctypes.windll.user32.SetCursorPos(nx, ny)
+                    if step_sleep > 0:
+                        time.sleep(step_sleep)
+            finally:
+                _send_inputs([_mouse_input(up_f)])
+                self._held_buttons.discard(btn)
+            return {
+                "ok": True,
+                "from": [sx, sy],
+                "to": [ex, ey],
+                "button": btn,
+                "steps": n_steps,
+                "duration_ms": int(dur_s * 1000),
+                "delivery": "send_input",
+            }
+        if sent_down == 0 and _verified_hwnd and sys.platform == "win32":
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+            u32.ScreenToClient.restype = wintypes.BOOL
+            u32.ChildWindowFromPointEx.argtypes = [wintypes.HWND, wintypes.POINT, wintypes.UINT]
+            u32.ChildWindowFromPointEx.restype = wintypes.HWND
+            u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            u32.PostMessageW.restype = wintypes.BOOL
+
+            target_h = int(_verified_hwnd)
+            pt_start = wintypes.POINT(sx, sy)
+            u32.ScreenToClient(target_h, ctypes.byref(pt_start))
+            for _ in range(4):
+                ch = u32.ChildWindowFromPointEx(target_h, pt_start, 0)
+                if not ch or int(ch) == target_h:
+                    break
+                target_h = int(ch)
+                pt_start = wintypes.POINT(sx, sy)
+                u32.ScreenToClient(target_h, ctypes.byref(pt_start))
+
+            pt_end = wintypes.POINT(ex, ey)
+            u32.ScreenToClient(target_h, ctypes.byref(pt_end))
+            lp_start = ((pt_start.y & 0xFFFF) << 16) | (pt_start.x & 0xFFFF)
+            lp_end = ((pt_end.y & 0xFFFF) << 16) | (pt_end.x & 0xFFFF)
+            u32.PostMessageW(target_h, 0x0200, 0, lp_start)
+            u32.PostMessageW(target_h, wm_down, mk, lp_start)
+            try:
+                for i in range(1, n_steps + 1):
+                    t = i / n_steps
+                    eased = t * t * (3.0 - 2.0 * t)
+                    cx = round(pt_start.x + (pt_end.x - pt_start.x) * eased)
+                    cy = round(pt_start.y + (pt_end.y - pt_start.y) * eased)
+                    u32.PostMessageW(target_h, 0x0200, mk, ((cy & 0xFFFF) << 16) | (cx & 0xFFFF))
+                    if step_sleep > 0:
+                        time.sleep(step_sleep)
+            finally:
+                u32.PostMessageW(target_h, wm_up, 0, lp_end)
+            return {
+                "ok": True,
+                "from": [sx, sy],
+                "to": [ex, ey],
+                "button": btn,
+                "steps": n_steps,
+                "duration_ms": int(dur_s * 1000),
+                "delivery": "post_message",
+            }
+        return {"ok": False, "error": f"SendInput failed for drag {btn} down"}
+
+    def key_hold(self, keys: str, duration_ms: int = 200, action: str = "hold") -> dict[str, Any]:
+        """Hold key(s) down for duration_ms (`hold`), press and keep (`down`), or release (`up`)."""
+        guard = self._guard_input()
+        if guard:
+            return guard
+        act = (action or "hold").strip().lower()
+        if act not in ("hold", "down", "up"):
+            return {"ok": False, "error": f"invalid key action: {action} (use hold, down, or up)"}
+        if self.session_policy is not None and act != "up":
+            fg = self.active_window()
+            pol_err = self._check_policy_for_window(str(fg.get("title", "")), hwnd=int(fg.get("hwnd", 0)), for_input=True)
+            if pol_err:
+                return pol_err
+        try:
+            vks = self.parse_hotkey(keys)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if act == "up":
+            inputs = [_key_vk_input(vk, True) for vk in reversed(vks)]
+            sent = _send_inputs(inputs)
+            for vk in vks:
+                self._held_vks.discard(vk)
+            return {"ok": sent == len(inputs), "keys": keys, "action": "up", "held_vks": sorted(self._held_vks)}
+        inputs_d = [_key_vk_input(vk, False) for vk in vks]
+        sent_d = _send_inputs(inputs_d)
+        if sent_d != len(inputs_d):
+            return {"ok": False, "error": f"SendInput sent {sent_d}/{len(inputs_d)} key-down events"}
+        for vk in vks:
+            self._held_vks.add(vk)
+        if act == "down":
+            return {"ok": True, "keys": keys, "action": "down", "held_vks": sorted(self._held_vks)}
+        dur_s = max(0.02, min(float(duration_ms) / 1000.0, 3.0))
+        try:
+            time.sleep(dur_s)
+        finally:
+            _send_inputs([_key_vk_input(vk, True) for vk in reversed(vks)])
+            for vk in vks:
+                self._held_vks.discard(vk)
+        return {"ok": True, "keys": keys, "action": "hold", "duration_ms": int(dur_s * 1000)}
+
+    def window_manage(
+        self,
+        window_title: str,
+        action: str = "restore",
+        width: int | None = None,
+        height: int | None = None,
+        x: int | None = None,
+        y: int | None = None,
+    ) -> dict[str, Any]:
+        """Manage an authorized window: maximize, minimize, restore, close, or resize/move."""
+        guard = self._guard_input()
+        if guard:
+            return guard
+        hwnd, title = self._resolve_window_hwnd(window_title)
+        if not hwnd:
+            return {"ok": False, "error": f"window not found matching: {window_title}"}
+        pol_err = self._check_policy_for_window(title, hwnd=hwnd, for_input=True)
+        if pol_err:
+            return pol_err
+        act = (action or "restore").strip().lower()
+        u32 = ctypes.windll.user32
+        if act == "maximize":
+            u32.ShowWindow(hwnd, SW_MAXIMIZE)
+        elif act == "minimize":
+            u32.ShowWindow(hwnd, SW_MINIMIZE)
+        elif act == "restore":
+            u32.ShowWindow(hwnd, SW_RESTORE)
+        elif act == "close":
+            u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        elif act in ("resize", "move"):
+            flags = SWP_NOZORDER
+            if x is None or y is None:
+                flags |= SWP_NOMOVE
+            if width is None or height is None:
+                flags |= SWP_NOSIZE
+            if (flags & SWP_NOMOVE) and (flags & SWP_NOSIZE):
+                return {"ok": False, "error": "resize/move requires width+height and/or x+y"}
+            u32.ShowWindow(hwnd, SW_RESTORE)
+            ok_pos = bool(
+                u32.SetWindowPos(
+                    hwnd,
+                    0,
+                    int(x or 0),
+                    int(y or 0),
+                    max(120, int(width or 0)),
+                    max(80, int(height or 0)),
+                    flags,
+                )
+            )
+            if not ok_pos:
+                return {"ok": False, "error": f"SetWindowPos failed for window: {title}"}
+        else:
+            return {"ok": False, "error": f"unsupported window action: {action}"}
+        return {"ok": True, "window_title": title, "hwnd": hwnd, "action": act}
 
     def type_text(self, text: str, interval_ms: int = 0) -> dict[str, Any]:
         """Layout-independent Unicode typing via SendInput (works for Russian Cyrillic & English)."""
@@ -1209,4 +1567,206 @@ class DesktopTools:
             "capture_fps": pm["capture_fps"],
             "vision_fps": pm["vision_fps"],
             "target": hit.get("target"),
+        }
+
+    def scroll_until(
+        self,
+        window_title: str,
+        query: str = "",
+        text: str = "",
+        max_scrolls: int = 8,
+        delta: int = -360,
+        direction: str = "vertical",
+        lang: str = "en-US",
+    ) -> dict[str, Any]:
+        """Closed-loop scroll-and-inspect macro: stops immediately when UIA control or OCR text becomes visible."""
+        guard = self._guard_input()
+        if guard:
+            return guard
+        q = _clean_control_query(query).lower()
+        t_q = (text or "").strip()
+        if not q and not t_q:
+            return {"ok": False, "error": "query or text is required for scroll_until"}
+        hwnd, title = self._resolve_window_hwnd(window_title)
+        if not hwnd:
+            return {"ok": False, "error": f"window not found matching: {window_title}"}
+        pol_err = self._check_policy_for_window(title, hwnd=hwnd, for_input=True)
+        if pol_err:
+            return pol_err
+        self.focus_window(title)
+        limit = max(1, min(int(max_scrolls), 20))
+        is_horiz = (direction or "vertical").strip().lower() == "horizontal"
+        perc = self._get_perceptor() if t_q else None
+
+        # Determine window center for targeted wheel input.
+        rect = wintypes.RECT()
+        cx, cy = None, None
+        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            cx = (rect.left + rect.right) // 2
+            cy = (rect.top + rect.bottom) // 2
+
+        for step in range(limit + 1):
+            if q:
+                insp = self.uia_inspect(window_title=title, max_items=100)
+                if insp.get("ok"):
+                    for el in insp.get("elements", []):
+                        nm = str(el.get("name", "")).lower()
+                        aid = str(el.get("automation_id", "")).lower()
+                        val = str(el.get("value", "")).lower()
+                        if q in nm or q in aid or q in val:
+                            return {
+                                "ok": True,
+                                "found": True,
+                                "source": "uia",
+                                "window_title": title,
+                                "scrolls_used": step,
+                                "control": el,
+                            }
+            if t_q and perc is not None:
+                loc = perc.locate_target(hwnd, text=t_q, max_age_ms=350.0)
+                if loc.get("ok"):
+                    return {
+                        "ok": True,
+                        "found": True,
+                        "source": loc.get("source", "winrt_ocr"),
+                        "window_title": title,
+                        "scrolls_used": step,
+                        "center_screen": loc.get("center_screen"),
+                        "target": loc.get("target"),
+                    }
+            if step == limit:
+                break
+            sc = (
+                self.scroll_horizontal(delta, x=cx, y=cy, _verified_hwnd=hwnd)
+                if is_horiz
+                else self.scroll(delta, x=cx, y=cy, _verified_hwnd=hwnd)
+            )
+            if not sc.get("ok"):
+                return {**sc, "found": False, "scrolls_used": step}
+            time.sleep(0.18)
+        return {
+            "ok": True,
+            "found": False,
+            "window_title": title,
+            "scrolls_used": limit,
+            "query": query,
+            "text": text,
+        }
+
+    def capture_window_png_bytes(self, window_title: str = "", max_side: int = 960) -> bytes | None:
+        """Capture an authorized window as compact PNG bytes for native mmproj vision backends."""
+        if sys.platform != "win32":
+            return None
+        hwnd, title = self._resolve_window_hwnd(window_title)
+        if not hwnd:
+            return None
+        if self._check_policy_for_window(title, hwnd=hwnd, for_input=False):
+            return None
+        try:
+            import cv2
+
+            perc = self._get_perceptor()
+            frame, _, _ = perc.capture_fresh(hwnd, max_age_ms=400.0)
+            if frame is None or frame.pixels_bgr is None:
+                return None
+            img = frame.pixels_bgr
+            h_i, w_i = img.shape[:2]
+            ms = max(256, int(max_side))
+            if max(h_i, w_i) > ms:
+                scale = ms / float(max(h_i, w_i))
+                img = cv2.resize(img, (max(1, int(w_i * scale)), max(1, int(h_i * scale))), interpolation=cv2.INTER_AREA)
+            ok_enc, buf = cv2.imencode(".png", img)
+            return buf.tobytes() if ok_enc else None
+        except Exception:
+            return None
+
+    def watch_region(
+        self,
+        window_title: str,
+        x: int = 0,
+        y: int = 0,
+        width: int = 0,
+        height: int = 0,
+        timeout_s: float = 4.0,
+        poll_ms: int = 100,
+        min_change_pct: float = 1.0,
+    ) -> dict[str, Any]:
+        """Closed-loop frame-diff watcher over a window (or sub-region) without LLM polling turns."""
+        if sys.platform != "win32":
+            return {"ok": False, "error": "Windows only"}
+        hwnd, title = self._resolve_window_hwnd(window_title)
+        if not hwnd:
+            return {"ok": False, "error": f"window not found matching: {window_title}"}
+        pol_err = self._check_policy_for_window(title, hwnd=hwnd, for_input=False)
+        if pol_err:
+            return pol_err
+        res_ptr = ctypes.c_size_t(0)
+        u32 = ctypes.windll.user32
+        if bool(u32.IsHungAppWindow(hwnd)) or (
+            u32.SendMessageTimeoutW(hwnd, 0x0000, 0, 0, 0x0002, 400, ctypes.byref(res_ptr)) == 0
+        ):
+            return {
+                "ok": False,
+                "is_hung": True,
+                "changed": False,
+                "window_title": title,
+                "error": f"Window '{title}' is unresponsive (hung UI thread).",
+            }
+        import cv2
+        import numpy as np
+
+        perc = self._get_perceptor()
+        base_frame, _, reason = perc.capture_fresh(hwnd, max_age_ms=250.0)
+        if base_frame is None or base_frame.pixels_bgr is None:
+            return {"ok": False, "error": f"failed to capture baseline frame ({reason})"}
+
+        def _crop_gray(bgr: Any) -> tuple[Any, tuple[int, int]]:
+            h_img, w_img = bgr.shape[:2]
+            if width > 0 and height > 0:
+                rx = max(0, min(int(x), w_img - 1))
+                ry = max(0, min(int(y), h_img - 1))
+                rw = max(1, min(int(width), w_img - rx))
+                rh = max(1, min(int(height), h_img - ry))
+                sub = bgr[ry : ry + rh, rx : rx + rw]
+                return cv2.cvtColor(sub, cv2.COLOR_BGR2GRAY), (rx, ry)
+            return cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), (0, 0)
+
+        base_gray, (ox, oy) = _crop_gray(base_frame.pixels_bgr)
+        t0 = time.monotonic()
+        deadline = t0 + max(0.2, min(float(timeout_s), 15.0))
+        poll_s = max(0.03, min(float(poll_ms) / 1000.0, 1.0))
+        thresh_pct = max(0.05, min(float(min_change_pct), 100.0))
+        last_pct = 0.0
+
+        while time.monotonic() < deadline:
+            time.sleep(poll_s)
+            cur_frame, _, _ = perc.capture_fresh(hwnd, max_age_ms=150.0)
+            if cur_frame is None or cur_frame.pixels_bgr is None:
+                continue
+            cur_gray, _ = _crop_gray(cur_frame.pixels_bgr)
+            if cur_gray.shape != base_gray.shape:
+                base_gray = cur_gray
+                continue
+            diff = cv2.absdiff(base_gray, cur_gray)
+            _, mask = cv2.threshold(diff, 18, 255, cv2.THRESH_BINARY)
+            changed_px = int(np.count_nonzero(mask))
+            total_px = int(mask.size) or 1
+            pct = (changed_px * 100.0) / total_px
+            last_pct = pct
+            if pct >= thresh_pct:
+                bx, by, bw, bh = cv2.boundingRect(mask)
+                return {
+                    "ok": True,
+                    "changed": True,
+                    "window_title": title,
+                    "change_pct": round(pct, 2),
+                    "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+                    "bbox_local": [ox + bx, oy + by, bw, bh],
+                }
+        return {
+            "ok": True,
+            "changed": False,
+            "window_title": title,
+            "change_pct": round(last_pct, 2),
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
         }

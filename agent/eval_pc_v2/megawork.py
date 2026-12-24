@@ -172,8 +172,15 @@ def setup_mw_03_git_conflict(ws: Path, verifier_dir: Path, seed: int = 42) -> di
     verifier_dir.mkdir(parents=True, exist_ok=True)
     repo = ws / "billing_lib"
     if repo.exists():
-        shutil.rmtree(repo, ignore_errors=True)
-    repo.mkdir(parents=True)
+        import os as _os, stat as _stat
+        def _rm_ro(func: Any, path: str, _exc: Any) -> None:
+            try:
+                _os.chmod(path, _stat.S_IWRITE)
+                func(path)
+            except OSError:
+                pass
+        shutil.rmtree(repo, onexc=_rm_ro)
+    repo.mkdir(parents=True, exist_ok=True)
 
     (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
     (repo / "calculator.py").write_text(
@@ -568,7 +575,10 @@ def setup_mw_08_four_app_csv(ws: Path, seed: int = 42) -> tuple[Path, float]:
     ]
     lines = ["date,region,amount,status"]
     for i, (dt, reg, amt) in enumerate(rows):
-        amts = f"{amt:.2f}".replace(".", ",") if i % 2 == 0 else f"{amt:.2f}"
+        if i % 2 == 0:
+            amts = f'"{amt:.2f}"'.replace(".", ",")
+        else:
+            amts = f"{amt:.2f}"
         lines.append(f"{dt},{reg},{amts},PAID")
     csv_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
     east_sum = round(sum(a for _, r, a in rows if r == "EAST"), 2)
@@ -818,8 +828,15 @@ def setup_mw_11_refactor(ws: Path, verifier_dir: Path, seed: int = 42) -> dict[s
     verifier_dir.mkdir(parents=True, exist_ok=True)
     repo = ws / "core_pkg"
     if repo.exists():
-        shutil.rmtree(repo, ignore_errors=True)
-    repo.mkdir(parents=True)
+        import os as _os, stat as _stat
+        def _rm_ro(func: Any, path: str, _exc: Any) -> None:
+            try:
+                _os.chmod(path, _stat.S_IWRITE)
+                func(path)
+            except OSError:
+                pass
+        shutil.rmtree(repo, onexc=_rm_ro)
+    repo.mkdir(parents=True, exist_ok=True)
 
     (repo / ".gitignore").write_text("__pycache__/\n*.pyc\n", encoding="utf-8")
     (repo / "models.py").write_text(

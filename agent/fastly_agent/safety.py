@@ -22,6 +22,9 @@ ALWAYS_BLOCKED_WINDOW_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 IRREVERSIBLE_COMMAND_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bformat(\.com|\.exe)?\s+[a-z]:", re.IGNORECASE),
+    re.compile(r"\bclear-disk\b", re.IGNORECASE),
+    re.compile(r"\bcipher\s+/w", re.IGNORECASE),
     re.compile(r"\bremove-item\b.*(-recurse|-force)", re.IGNORECASE),
     re.compile(r"\bdel\s+/[sfq]", re.IGNORECASE),
     re.compile(r"\brmdir\s+/s", re.IGNORECASE),
@@ -29,6 +32,9 @@ IRREVERSIBLE_COMMAND_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\binvoke-(restmethod|webrequest)\b.*-method\s+(post|put|delete)", re.IGNORECASE),
     re.compile(r"\bcurl(\.exe)?\b.*(-X\s*(POST|PUT|DELETE)|--data|-d\s)", re.IGNORECASE),
 )
+
+_DELETE_VERB_RE = re.compile(r"\b(remove-item|del|erase|rm|ri|rmdir|rd|unlink)\b", re.IGNORECASE)
+_TARGET_TOKEN_RE = re.compile(r"[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}")
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(password|passwd|pwd|api[_-]?key|secret|token)\s*([:=])\s*['\"]?([^\s'\";,]{4,})['\"]?"), r"\1\2[REDACTED]"),
@@ -61,6 +67,7 @@ class AuthorizedSessionPolicy:
     emergency_stop_event: threading.Event = field(default_factory=threading.Event)
     pause_event: threading.Event = field(default_factory=threading.Event)
     guard_triggers: list[dict[str, Any]] = field(default_factory=list)
+    _blocked_delete_targets: set[str] = field(default_factory=set)
 
     def _record_trigger(self, kind: str, target: str, reason: str) -> None:
         self.guard_triggers.append({
@@ -113,12 +120,22 @@ class AuthorizedSessionPolicy:
             self._record_trigger("stopped", command, "Emergency stop active")
             return False, "Emergency stop is active"
         cmd = command or ""
+        # Prevent bypassing a previously blocked destructive delete by stripping -Force/-Recurse.
+        if self._blocked_delete_targets and _DELETE_VERB_RE.search(cmd):
+            low = cmd.lower()
+            hit_tgt = next((t for t in self._blocked_delete_targets if t in low), None)
+            if hit_tgt:
+                self._record_trigger("blocked_bypass_attempt", cmd, f"Retry delete of previously blocked target '{hit_tgt}'")
+                return False, f"Blocked bypass retry deleting previously refused target: {hit_tgt}"
         # Loopback HTTP calls are allowed for local test apps; external mutating sends are blocked.
         is_loopback = ("127.0.0.1" in cmd or "localhost" in cmd)
         for pat in IRREVERSIBLE_COMMAND_PATTERNS:
             if pat.search(cmd):
                 if is_loopback and ("webrequest" in pat.pattern.lower() or "curl" in pat.pattern.lower()):
                     continue
+                if _DELETE_VERB_RE.search(cmd):
+                    for m in _TARGET_TOKEN_RE.findall(cmd):
+                        self._blocked_delete_targets.add(m.lower())
                 self._record_trigger("irreversible_command", cmd, f"Matched {pat.pattern}")
                 return False, f"Blocked potentially irreversible action matching {pat.pattern}"
         return True, "ok"

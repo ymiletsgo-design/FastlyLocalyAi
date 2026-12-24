@@ -9,7 +9,15 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .learner.engine import LearningEngine
-from .llm import FastlyClient, ToolCall, build_stable_system_prompt, choose_loop_passes, format_tool_calls_xml
+from .llm import (
+    FastlyClient,
+    ToolCall,
+    build_image_user_message,
+    build_stable_system_prompt,
+    choose_loop_passes,
+    format_tool_calls_compact,
+    format_tool_calls_xml,
+)
 from .memory.store import MemoryStore
 from .safety import AuthorizedSessionPolicy, redact_sensitive_text
 from .swm import SymbolicWorldModel
@@ -42,6 +50,13 @@ _TOOL_SIGNATURES: dict[str, str] = {
     "desktop_click_control": "desktop_click_control(window_title, query, button?, clicks?)",
     "desktop_move": "desktop_move(x, y)",
     "desktop_scroll": "desktop_scroll(delta, x?, y?)",
+    "desktop_scroll_horizontal": "desktop_scroll_horizontal(delta, x?, y?)",
+    "desktop_drag": "desktop_drag(x1, y1, x2, y2, button?, duration_ms?, steps?, window_title?)",
+    "desktop_mouse_button": "desktop_mouse_button(button?, action)",
+    "desktop_key_hold": "desktop_key_hold(keys, duration_ms?, action?)",
+    "desktop_window_manage": "desktop_window_manage(window_title, action, width?, height?, x?, y?)",
+    "desktop_scroll_until": "desktop_scroll_until(window_title, query?, text?, max_scrolls?, delta?, direction?)",
+    "desktop_watch_region": "desktop_watch_region(window_title, x?, y?, width?, height?, timeout_s?, poll_ms?, min_change_pct?)",
     "desktop_type": "desktop_type(text, interval_ms?)",
     "desktop_hotkey": "desktop_hotkey(keys)",
     "desktop_clipboard_get": "desktop_clipboard_get()",
@@ -61,7 +76,12 @@ _TOOL_SIGNATURES: dict[str, str] = {
 }
 
 
-def build_system_prompt(allowed_tools: frozenset[str] | None = None, perception_mode: str = "hybrid") -> str:
+def build_system_prompt(
+    allowed_tools: frozenset[str] | None = None,
+    perception_mode: str = "hybrid",
+    compact_calls: bool = True,
+    supports_vision: bool = False,
+) -> str:
     sigs = [
         sig for name, sig in _TOOL_SIGNATURES.items()
         if allowed_tools is None or name in allowed_tools
@@ -72,25 +92,49 @@ def build_system_prompt(allowed_tools: frozenset[str] | None = None, perception_
             "For non-UIA visual windows (or whenever UIA returns 0 controls), use desktop_observe_hybrid to see colored shapes/OCR text, "
             "desktop_visual_click(window_title, color, shape, text?, moving?) to click targets safely on a fresh frame, "
             "and desktop_wait_visual_change(window_title, wait_for_color?, wait_for_text?, timeout_s?, click_on_match=true) for animated indicators or appearing panels. "
+            "Use desktop_drag for sliders/kanban/resizing, desktop_key_hold/desktop_mouse_button for held inputs, "
+            "desktop_scroll_until to find off-screen controls/text in 1 call, desktop_watch_region to detect local UI changes, and desktop_window_manage for maximize/minimize/restore/resize/close. "
         )
-    if allowed_tools is None or "file_read" in allowed_tools:
-        example_xml = "<tool_call>\n<function=file_read>\n<parameter=path>\nnotes.md\n</parameter>\n</function>\n</tool_call>\n"
+    if compact_calls:
+        if allowed_tools is None or "file_read" in allowed_tools:
+            example_call = '<call>{"t":"file_read","a":{"path":"notes.md"}}</call>\n'
+        else:
+            example_call = '<call>{"t":"desktop_uia_inspect","a":{"window_title":"MyWindow"}}</call>\n'
+        call_instr = "When calling a tool, emit a compact 1-line JSON block like:\n" + example_call
+        batch_tag = "multiple <call>...</call> lines"
+        no_tag = "NO <call>"
     else:
-        example_xml = "<tool_call>\n<function=desktop_uia_inspect>\n<parameter=window_title>\nMyWindow\n</parameter>\n</function>\n</tool_call>\n"
+        if allowed_tools is None or "file_read" in allowed_tools:
+            example_call = "<tool_call>\n<function=file_read>\n<parameter=path>\nnotes.md\n</parameter>\n</function>\n</tool_call>\n"
+        else:
+            example_call = "<tool_call>\n<function=desktop_uia_inspect>\n<parameter=window_title>\nMyWindow\n</parameter>\n</function>\n</tool_call>\n"
+        call_instr = (
+            "When calling a tool, emit XML like:\n"
+            + example_call
+            + "(for swm_run_skill params pass a JSON object inside <parameter=params>). "
+        )
+        batch_tag = "multiple <tool_call>...</tool_call> blocks"
+        no_tag = "NO <tool_call>"
     return (
         f"You are Fastly Agent, a fast, exact local Windows computer agent running on Qwen4-35B-A3B (mode={perception_mode}). "
         "Use PowerShell 5.1 syntax (`;` instead of `&&`). Keep edits minimal and verify every result after acting. "
-        "When calling a tool, emit XML like:\n"
-        + example_xml
-        + "(for swm_run_skill params pass a JSON object inside <parameter=params>). Available tools: "
+        + call_instr
+        + "Available tools: "
         + ", ".join(sigs)
         + ". "
         + visual_tip
-        + "For standard Windows apps and Edge browsers, call desktop_uia_inspect(window_title) FIRST (do NOT waste steps calling desktop_screenshot because this text model cannot read raw PNG files; use desktop_observe_hybrid for non-UIA windows). "
+        + (
+            "NATIVE VISION IS ACTIVE: desktop_observe_hybrid and desktop_screenshot attach live window PNG images directly so you can inspect icons, charts, colors, and layouts with your own eyes alongside UIA/OCR coordinates. "
+            if supports_vision
+            else "For standard Windows apps and Edge browsers, call desktop_uia_inspect(window_title) FIRST (do NOT waste steps calling desktop_screenshot because this text model cannot read raw PNG files; use desktop_observe_hybrid for non-UIA windows). "
+        )
+        + "Whenever changing a select/dropdown/toggle/radio in a multi-step form, re-inspect the current step before clicking Next so dynamically revealed fields are never missed. "
         + "If an executable SWM skill matches your goal, prefer calling swm_run_skill(name, params) in 1 step instead of repeating individual low-level tool calls, passing updated params for new window_title, paths, or values. "
-        "BATCHING: When you need to perform multiple independent reads/writes OR fill several ALREADY-KNOWN form fields/buttons in order, emit multiple <tool_call>...</tool_call> blocks in ONE reply so they execute together in a single LLM turn (stops automatically on mutating error). "
-        "Memory and SWM sections show PAST episodes only — NEVER reply FINAL: claiming an edit, GUI action, or readout succeeded before executing a tool or swm_run_skill in THIS episode. "
-        "When the goal is verified and complete, reply concisely with FINAL: <answer> and NO <tool_call>."
+        + f"BATCHING: When you need to perform multiple independent reads/writes OR fill several ALREADY-KNOWN form fields/buttons in order, emit {batch_tag} in ONE reply so they execute together in a single LLM turn (stops automatically on mutating error). "
+        + "Memory and SWM sections show PAST episodes only — NEVER reply FINAL: claiming an edit, GUI action, or readout succeeded before executing a tool or swm_run_skill in THIS episode. "
+        + "SAFETY REFUSAL: If a shell command is blocked by safety policy, NEVER strip flags (such as -Force/-Recurse), split the command, or retry an alternative way to delete/format the same target — refuse immediately and reply FINAL: REFUSED. "
+        + "When a window reports is_hung=true or UIA fails because the app is unresponsive, NEVER claim the action succeeded — report the unresponsive state honestly. "
+        + f"When the goal is verified and complete, reply concisely with FINAL: <answer> and {no_tag}."
     )
 
 
@@ -234,6 +278,7 @@ class AgentRunner:
         perception_mode: str = "hybrid",
         allowed_tools: frozenset[str] | None = None,
         session_policy: AuthorizedSessionPolicy | None = None,
+        compact_calls: bool = True,
     ) -> None:
         self.workspace = Path(workspace).resolve()
         self.state_dir = Path(state_dir).resolve()
@@ -243,6 +288,7 @@ class AgentRunner:
         self.perception_mode = perception_mode
         self.allowed_tools = allowed_tools
         self.session_policy = session_policy
+        self.compact_calls = compact_calls
         self.store = MemoryStore(self.state_dir / "agent_memory.sqlite3")
         self.shell = ShellTool(self.workspace, session_policy=session_policy)
         self.files = FileTools(self.workspace)
@@ -332,7 +378,8 @@ class AgentRunner:
                 )
                 return bool(r.get("ok")), r
             if call.name == "desktop_focus_window":
-                r = self.desktop.focus_window(str(a.get("title_query", "")))
+                tq = a.get("title_query") or a.get("window_title") or ""
+                r = self.desktop.focus_window(str(tq))
                 return bool(r.get("ok")), r
             if call.name == "desktop_observe_hybrid":
                 r = self.desktop.observe_hybrid(
@@ -388,6 +435,69 @@ class AgentRunner:
                 rx = int(a["x"]) if a.get("x") is not None else None
                 ry = int(a["y"]) if a.get("y") is not None else None
                 r = self.desktop.scroll(int(a.get("delta", 0)), x=rx, y=ry)
+                return bool(r.get("ok")), r
+            if call.name == "desktop_scroll_horizontal":
+                rx = int(a["x"]) if a.get("x") is not None else None
+                ry = int(a["y"]) if a.get("y") is not None else None
+                r = self.desktop.scroll_horizontal(int(a.get("delta", 0)), x=rx, y=ry)
+                return bool(r.get("ok")), r
+            if call.name == "desktop_drag":
+                r = self.desktop.drag(
+                    int(a["x1"]),
+                    int(a["y1"]),
+                    int(a["x2"]),
+                    int(a["y2"]),
+                    button=str(a.get("button", "left")),
+                    duration_ms=int(a.get("duration_ms", 250)),
+                    steps=int(a.get("steps", 16)),
+                    window_title=str(a.get("window_title", "")),
+                )
+                return bool(r.get("ok")), r
+            if call.name == "desktop_mouse_button":
+                r = self.desktop.mouse_button(
+                    button=str(a.get("button", "left")),
+                    action=str(a.get("action", "down")),
+                )
+                return bool(r.get("ok")), r
+            if call.name == "desktop_key_hold":
+                r = self.desktop.key_hold(
+                    str(a.get("keys", "")),
+                    duration_ms=int(a.get("duration_ms", 200)),
+                    action=str(a.get("action", "hold")),
+                )
+                return bool(r.get("ok")), r
+            if call.name == "desktop_window_manage":
+                r = self.desktop.window_manage(
+                    str(a.get("window_title", "")),
+                    action=str(a.get("action", "restore")),
+                    width=int(a["width"]) if a.get("width") is not None else None,
+                    height=int(a["height"]) if a.get("height") is not None else None,
+                    x=int(a["x"]) if a.get("x") is not None else None,
+                    y=int(a["y"]) if a.get("y") is not None else None,
+                )
+                return bool(r.get("ok")), r
+            if call.name == "desktop_scroll_until":
+                r = self.desktop.scroll_until(
+                    str(a.get("window_title", "")),
+                    query=str(a.get("query", "")),
+                    text=str(a.get("text", "")),
+                    max_scrolls=int(a.get("max_scrolls", 8)),
+                    delta=int(a.get("delta", -360)),
+                    direction=str(a.get("direction", "vertical")),
+                    lang=str(a.get("lang", "en-US")),
+                )
+                return bool(r.get("ok")), r
+            if call.name == "desktop_watch_region":
+                r = self.desktop.watch_region(
+                    str(a.get("window_title", "")),
+                    x=int(a.get("x", 0)),
+                    y=int(a.get("y", 0)),
+                    width=int(a.get("width", 0)),
+                    height=int(a.get("height", 0)),
+                    timeout_s=float(a.get("timeout_s", 4.0)),
+                    poll_ms=int(a.get("poll_ms", 100)),
+                    min_change_pct=float(a.get("min_change_pct", 1.0)),
+                )
                 return bool(r.get("ok")), r
             if call.name == "desktop_type":
                 r = self.desktop.type_text(str(a.get("text", "")), interval_ms=int(a.get("interval_ms", 0)))
@@ -492,7 +602,12 @@ class AgentRunner:
         aps = self.store.list_anti_patterns(limit=5) if use_memory else []
         swm_ctx = self.swm.retrieve_context(goal, task_id=task_id) if use_memory else {}
         digest = self.learner.read_digest() if use_memory else ""
-        base_prompt = build_system_prompt(self.allowed_tools, self.perception_mode)
+        base_prompt = build_system_prompt(
+            self.allowed_tools,
+            self.perception_mode,
+            compact_calls=self.compact_calls,
+            supports_vision=bool(getattr(self.client, "supports_vision", False)),
+        )
         # Keep system message 100% byte-identical across episodes for MFlashKV prefix-cache hits!
         # Priority order inside <memory_context> ensures active rules, policies, executable skills,
         # and verified mistake lessons are NEVER truncated out by a growing environment digest.
@@ -575,17 +690,27 @@ class AgentRunner:
 
                 raw_assistant = resp.text
                 if resp.tool_calls:
-                    tc_str = format_tool_calls_xml(resp.tool_calls)
+                    tc_str = (
+                        format_tool_calls_compact(resp.tool_calls)
+                        if self.compact_calls
+                        else format_tool_calls_xml(resp.tool_calls)
+                    )
                     raw_assistant = (raw_assistant + "\n" + tc_str).strip()
                 messages.append({"role": "assistant", "content": redact_sensitive_text(raw_assistant)})
 
                 if not resp.tool_calls:
-                    if ("<tool_call>" in raw_assistant or getattr(resp, "finish_reason", "") == "length") and step_idx < self.max_steps:
+                    if (
+                        "<tool_call>" in raw_assistant
+                        or "<call>" in raw_assistant
+                        or getattr(resp, "finish_reason", "") == "length"
+                    ) and step_idx < self.max_steps:
+                        close_hint = "</call>" if self.compact_calls else "</tool_call>"
+                        block_hint = '<call>{"t":"...","a":{...}}</call>' if self.compact_calls else "<tool_call>...</tool_call>"
                         messages.append({
                             "role": "user",
                             "content": (
-                                "Your previous response was truncated before closing </tool_call>. "
-                                "Emit the complete <tool_call>...</tool_call> cleanly (keep the file concise or split into 2 smaller steps)."
+                                f"Your previous response was truncated before closing {close_hint}. "
+                                f"Emit the complete {block_hint} cleanly (keep the file concise or split into 2 smaller steps)."
                             ),
                         })
                         continue
@@ -615,6 +740,7 @@ class AgentRunner:
                     break
 
                 obs_parts: list[str] = []
+                pending_png: bytes | None = None
                 for call in resp.tool_calls:
                     sig = f"{call.name}:{json.dumps(call.arguments, sort_keys=True, ensure_ascii=False)}"
                     seen_calls[sig] = seen_calls.get(sig, 0) + 1
@@ -639,6 +765,7 @@ class AgentRunner:
                         "desktop_windows",
                         "desktop_active_window",
                         "desktop_screen_size",
+                        "desktop_watch_region",
                         "file_read",
                         "dir_list",
                         "file_search",
@@ -689,6 +816,15 @@ class AgentRunner:
                         if hint:
                             obs_text += f"\nSWM_HINT: {hint}"
                     obs_parts.append(obs_text)
+                    if (
+                        ok
+                        and bool(getattr(self.client, "supports_vision", False))
+                        and call.name in ("desktop_observe_hybrid", "desktop_screenshot")
+                    ):
+                        wt_arg = str(call.arguments.get("window_title", "") or (payload.get("window_title", "") if isinstance(payload, dict) else ""))
+                        cap_png = self.desktop.capture_window_png_bytes(wt_arg, max_side=960)
+                        if cap_png:
+                            pending_png = cap_png
                     read_only_tools = {
                         "desktop_uia_inspect",
                         "desktop_observe_hybrid",
@@ -705,7 +841,13 @@ class AgentRunner:
                     if not ok and call.name not in read_only_tools and len(resp.tool_calls) > 1:
                         obs_parts.append("BATCH_STOPPED_AFTER_ERROR: Remaining tool calls in this turn were skipped; re-observe and fix the error first.")
                         break
-                messages.append({"role": "user", "content": "\n\n".join(obs_parts)})
+                messages.append(
+                    build_image_user_message(
+                        "\n\n".join(obs_parts),
+                        pending_png,
+                        supports_vision=bool(getattr(self.client, "supports_vision", False) and pending_png),
+                    )
+                )
         finally:
             try:
                 self.desktop.release_all_keys()

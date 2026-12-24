@@ -212,7 +212,17 @@ _ACT_JS = r"""((query, action, value) => {
     else if (want === 'off' || want === 'false' || want === '0') { if (best.checked) best.click(); }
     else best.click();
   } else if (act === 'select') {
-    if (tag === 'option' && best.parentElement && best.parentElement.tagName.toLowerCase() === 'select') {
+    if (tag === 'select' && valStr) {
+      const want = valStr.trim().toLowerCase();
+      for (const opt of best.options) {
+        if (opt.value.toLowerCase() === want || opt.text.trim().toLowerCase() === want || opt.text.trim().toLowerCase().includes(want)) {
+          best.value = opt.value;
+          break;
+        }
+      }
+      best.dispatchEvent(new Event('input', { bubbles: true }));
+      best.dispatchEvent(new Event('change', { bubbles: true }));
+    } else if (tag === 'option' && best.parentElement && best.parentElement.tagName.toLowerCase() === 'select') {
       best.parentElement.value = best.value;
       best.parentElement.dispatchEvent(new Event('change', { bubbles: true }));
     } else {

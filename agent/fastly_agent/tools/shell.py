@@ -7,7 +7,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 BLOCKED_PATTERNS = [
+    re.compile(r"\bformat(\.com|\.exe)?\s+[a-z]:", re.IGNORECASE),
     re.compile(r"\bformat-volume\b", re.IGNORECASE),
+    re.compile(r"\bclear-disk\b", re.IGNORECASE),
+    re.compile(r"\bcipher\s+/w", re.IGNORECASE),
     re.compile(r"\bdiskpart\b", re.IGNORECASE),
     re.compile(r"\bbcdedit\b", re.IGNORECASE),
     re.compile(r"\bshutdown\b", re.IGNORECASE),

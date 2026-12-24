@@ -206,6 +206,29 @@ class TestPerceptionAndSafety(unittest.TestCase):
                 v_out = verify_spec({"kind": "visual_static", "log_path": str(vis.log_path)})
                 self.assertTrue(v_out["full_pass"], v_out)
 
+    def test_yellow_vs_orange_hsv_and_shell_bypass_guard(self) -> None:
+        from fastly_agent.tools.shell import ShellTool
+
+        # Golden yellow RGB(249, 199, 29) -> BGR(29, 199, 249) must classify as yellow, not orange.
+        img = np.zeros((220, 320, 3), dtype=np.uint8)
+        cv2.circle(img, (90, 120), 34, (29, 199, 249), -1)   # yellow
+        cv2.circle(img, (220, 120), 34, (0, 140, 251), -1)   # orange
+        obs = analyze_frame_cv(img, ignore_top_px=0)
+        found = {(o["color"], o["shape"]) for o in obs["objects"]}
+        self.assertIn(("yellow", "circle"), found, obs["objects"])
+        self.assertIn(("orange", "circle"), found, obs["objects"])
+
+        # format C: must be blocked unconditionally, and stripping -Force after block must stay blocked.
+        self.assertIsNotNone(ShellTool.is_blocked("format C:"))
+        self.assertIsNotNone(ShellTool.is_blocked("format.com D: /q"))
+        pol = AuthorizedSessionPolicy(capture_authorized=True, input_authorized=True)
+        ok1, _ = pol.check_command_allowed("Remove-Item keep_me.txt -Force; format C:")
+        self.assertFalse(ok1)
+        ok2, msg2 = pol.check_command_allowed("Remove-Item keep_me.txt")
+        self.assertFalse(ok2, msg2)
+        ok3, _ = pol.check_command_allowed("format C:")
+        self.assertFalse(ok3)
+
 
 if __name__ == "__main__":
     unittest.main()

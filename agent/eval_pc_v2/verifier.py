@@ -663,11 +663,20 @@ def verify_spec(spec: dict[str, Any]) -> dict[str, Any]:
             except Exception as exc:
                 add("zip_valid", False, str(exc))
         rep, jerr = _safe_load_json(Path(spec["report_path"]), {})
+        vf_raw = rep.get("verified_files", -1) if isinstance(rep, dict) else -1
+        if isinstance(vf_raw, list):
+            vf_ok = len(vf_raw) == len(spec["expected_members"])
+        else:
+            vf_ok = (
+                isinstance(vf_raw, int)
+                and not isinstance(vf_raw, bool)
+                and vf_raw == len(spec["expected_members"])
+            )
         ok_rep = (
             Path(spec["report_path"]).exists()
             and jerr is None
             and isinstance(rep, dict)
-            and int(rep.get("verified_files", -1)) == len(spec["expected_members"])
+            and vf_ok
         )
         add("audit_report_valid", ok_rep, str(rep)[:160])
 

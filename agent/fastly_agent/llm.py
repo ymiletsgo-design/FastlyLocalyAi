@@ -62,10 +62,100 @@ def _coerce_xml_param(raw: str) -> Any:
     return val
 
 
-def parse_tool_calls_from_text(text: str) -> tuple[str, list[ToolCall]]:
-    """Extract `<tool_call>...</tool_call>` blocks supporting both JSON and Qwen native XML."""
+def _extract_compact_obj(raw: str) -> ToolCall | None:
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    name = obj.get("t") or obj.get("name")
+    args = obj.get("a") if "a" in obj else obj.get("arguments", {})
+    if isinstance(name, str) and name and isinstance(args, dict):
+        return ToolCall(id="", name=name, arguments=args)
+    return None
+
+
+def parse_compact_calls(text: str) -> tuple[str, list[ToolCall]]:
+    """Parse `<call>{"t":"tool","a":{...}}</call>` (and unclosed `<call>{...}` / bare JSON lines) via stdlib JSON decoder."""
     calls: list[ToolCall] = []
-    for match in TOOL_CALL_RE.finditer(text):
+    out_parts: list[str] = []
+    decoder = json.JSONDecoder()
+    pos = 0
+    open_tag = "<call>"
+    close_tag = "</call>"
+    n = len(text)
+    while pos < n:
+        start = text.find(open_tag, pos)
+        if start < 0:
+            out_parts.append(text[pos:])
+            break
+        out_parts.append(text[pos:start])
+        body_start = start + len(open_tag)
+        while body_start < n and text[body_start] in " \t\r\n":
+            body_start += 1
+        # Decode exactly one JSON object starting at body_start (works whether </call> is present or omitted).
+        tc: ToolCall | None = None
+        after_json = body_start
+        if body_start < n and text[body_start] == "{":
+            try:
+                obj, after_json = decoder.raw_decode(text, body_start)
+                if isinstance(obj, dict):
+                    name = obj.get("t") or obj.get("name")
+                    args = obj.get("a") if "a" in obj else obj.get("arguments", {})
+                    if isinstance(name, str) and name and isinstance(args, dict):
+                        tc = ToolCall(id=f"tc_{len(calls)}", name=name, arguments=args)
+            except json.JSONDecodeError:
+                tc = None
+        if tc is not None:
+            calls.append(tc)
+            tail = after_json
+            while tail < n and text[tail] in " \t\r\n":
+                tail += 1
+            if text.startswith(close_tag, tail):
+                pos = tail + len(close_tag)
+            else:
+                # Advance to just after the JSON object so adjacent `<call>{...}` lines parse cleanly.
+                pos = after_json
+        else:
+            # Preserve malformed block verbatim so caller/truncation recovery can see it.
+            end = text.find(close_tag, body_start)
+            if end < 0:
+                out_parts.append(text[start:])
+                break
+            out_parts.append(text[start:end + len(close_tag)])
+            pos = end + len(close_tag)
+    cleaned = "".join(out_parts)
+    # Fallback: recover compact `{"t":"...","a":{...}}` emitted inside ```json fences or standalone lines.
+    if not calls and '{"t"' in cleaned:
+        kept_lines: list[str] = []
+        for ln in cleaned.splitlines():
+            s = ln.strip()
+            if s.startswith('{"t":') and s.endswith("}"):
+                tc = _extract_compact_obj(s)
+                if tc is not None:
+                    tc.id = f"tc_{len(calls)}"
+                    calls.append(tc)
+                    continue
+            kept_lines.append(ln)
+        if calls:
+            cleaned = "\n".join(kept_lines)
+    return cleaned.strip(), calls
+
+
+def format_tool_calls_compact(calls: list[ToolCall]) -> str:
+    """Format tool calls as compact 1-line JSON blocks (~45-55% fewer tokens than verbose XML)."""
+    lines: list[str] = []
+    for c in calls:
+        body = json.dumps({"t": c.name, "a": c.arguments or {}}, ensure_ascii=False, separators=(",", ":"))
+        lines.append(f"<call>{body}</call>")
+    return "\n".join(lines)
+
+
+def parse_tool_calls_from_text(text: str) -> tuple[str, list[ToolCall]]:
+    """Extract compact `<call>{...}</call>` and `<tool_call>...</tool_call>` blocks."""
+    cleaned, calls = parse_compact_calls(text)
+    for match in TOOL_CALL_RE.finditer(cleaned):
         raw = match.group(1).strip()
         if not raw:
             continue
@@ -75,8 +165,8 @@ def parse_tool_calls_from_text(text: str) -> tuple[str, list[ToolCall]]:
             except json.JSONDecodeError:
                 obj = None
             if isinstance(obj, dict):
-                name = obj.get("name")
-                args = obj.get("arguments", {})
+                name = obj.get("name") or obj.get("t")
+                args = obj.get("arguments", obj.get("a", {}))
                 if isinstance(args, str):
                     try:
                         args = json.loads(args)
@@ -95,7 +185,7 @@ def parse_tool_calls_from_text(text: str) -> tuple[str, list[ToolCall]]:
                 args_d[pkey] = pval
             if fname:
                 calls.append(ToolCall(id=f"tc_{len(calls)}", name=fname, arguments=args_d))
-    cleaned = TOOL_CALL_RE.sub("", text).strip()
+    cleaned = TOOL_CALL_RE.sub("", cleaned).strip()
     return cleaned, calls
 
 

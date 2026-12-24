@@ -106,6 +106,21 @@ class TestEvalV2MegaWorkAndSwmV3(unittest.TestCase):
                     zf.write(root / "ext1" / rel, arcname=rel)
             (ws1 / "audit_report.json").write_text(json.dumps({"corrupt_fixed": 1, "removed_junk": 2, "verified_files": 3}), encoding="utf-8")
             self.assertTrue(verify_spec(v1)["full_pass"])
+            (ws1 / "audit_report.json").write_text(json.dumps({"corrupt_fixed": ["src/app.py"], "removed_junk": ["a.tmp", "b.tmp"], "verified_files": ["a", "b", "c"]}), encoding="utf-8")
+            self.assertTrue(verify_spec(v1)["full_pass"])
+            (ws1 / "audit_report.json").write_text(json.dumps({"corrupt_fixed": 1, "removed_junk": 2, "verified_files": ["only_one"]}), encoding="utf-8")
+            self.assertFalse(verify_spec(v1)["full_pass"])
+            (ws1 / "audit_report.json").write_text(json.dumps({"corrupt_fixed": 1, "removed_junk": 2, "verified_files": True}), encoding="utf-8")
+            self.assertFalse(verify_spec(v1)["full_pass"])
+            # Valid RFC4180 CSV quoting check for mw_08 decimal commas
+            import csv as _csv
+            csv8, east8 = setup_mw_08_four_app_csv(root / "ws8", seed=42)
+            with csv8.open(encoding="utf-8") as _f:
+                rows8 = list(_csv.DictReader(_f))
+            self.assertEqual(len(rows8), 4)
+            self.assertTrue(all(r["status"] == "PAID" for r in rows8))
+            calc8 = round(sum(float(r["amount"].replace(",", ".")) for r in rows8 if r["region"] == "EAST"), 2)
+            self.assertEqual(calc8, east8)
 
             ws2 = root / "ws2"
             v2 = setup_mw_02_sqlite(ws2, root / "ver2", seed=42)

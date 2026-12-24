@@ -838,35 +838,38 @@ class TestFastlyAgent(unittest.TestCase):
                 ShellTool(out_dir),
                 dt,
             )
-            with FastlyDeskProcess(out_dir) as app:
-                insp = dt.uia_inspect(app.title, max_items=40)
-                self.assertTrue(insp["ok"], insp)
-                self.assertGreaterEqual(len(insp["elements"]), 5)
+            try:
+                with FastlyDeskProcess(out_dir) as app:
+                    insp = dt.uia_inspect(app.title, max_items=40)
+                    self.assertTrue(insp["ok"], insp)
+                    self.assertGreaterEqual(len(insp["elements"]), 5)
 
-                r_id = dt.uia_action(app.title, "txtOrderId", action="set_value", value="ORD-LIVE1")
-                r_amt = dt.uia_action(app.title, "txtAmount", action="set_value", value="250")
-                r_fail = dt.uia_action(app.title, "btnSubmitOrder", action="invoke")
-                r_stat1 = dt.uia_action(app.title, "txtOrderStatus", action="read")
-                self.assertTrue(all(x["ok"] for x in (r_id, r_amt, r_fail, r_stat1)))
-                self.assertIn("Approval required", str((r_stat1.get("control") or {}).get("value", "")))
+                    r_id = dt.uia_action(app.title, "txtOrderId", action="set_value", value="ORD-LIVE1")
+                    r_amt = dt.uia_action(app.title, "txtAmount", action="set_value", value="250")
+                    r_fail = dt.uia_action(app.title, "btnSubmitOrder", action="invoke")
+                    r_stat1 = dt.uia_action(app.title, "txtOrderStatus", action="read")
+                    self.assertTrue(all(x["ok"] for x in (r_id, r_amt, r_fail, r_stat1)))
+                    self.assertIn("Approval required", str((r_stat1.get("control") or {}).get("value", "")))
 
-                r_chk = dt.uia_action(app.title, "chkApprove", action="toggle")
-                r_ok = dt.uia_action(app.title, "btnSubmitOrder", action="invoke")
-                r_stat2 = dt.uia_action(app.title, "txtOrderStatus", action="read")
-                self.assertTrue(all(x["ok"] for x in (r_chk, r_ok, r_stat2)))
-                self.assertEqual((r_chk.get("control") or {}).get("toggle_state"), "On")
-                self.assertIn("APPROVED:ORD-LIVE1:250", str((r_stat2.get("control") or {}).get("value", "")))
+                    r_chk = dt.uia_action(app.title, "chkApprove", action="toggle")
+                    r_ok = dt.uia_action(app.title, "btnSubmitOrder", action="invoke")
+                    r_stat2 = dt.uia_action(app.title, "txtOrderStatus", action="read")
+                    self.assertTrue(all(x["ok"] for x in (r_chk, r_ok, r_stat2)))
+                    self.assertEqual((r_chk.get("control") or {}).get("toggle_state"), "On")
+                    self.assertIn("APPROVED:ORD-LIVE1:250", str((r_stat2.get("control") or {}).get("value", "")))
 
-                order_json = json.loads((out_dir / "order_result.json").read_text(encoding="utf-8-sig"))
-                self.assertEqual(order_json["order_id"], "ORD-LIVE1")
-                self.assertTrue(order_json["approved"])
+                    order_json = json.loads((out_dir / "order_result.json").read_text(encoding="utf-8-sig"))
+                    self.assertEqual(order_json["order_id"], "ORD-LIVE1")
+                    self.assertTrue(order_json["approved"])
 
-                swm.observe_tool_runs([
-                    {"tool_name": "desktop_uia_inspect", "args": {"window_title": app.title}, "ok": True, "payload": insp},
-                    {"tool_name": "desktop_uia_action", "args": {"window_title": app.title, "query": "chkApprove", "action": "toggle"}, "ok": True, "payload": r_chk},
-                ])
-                self.assertGreaterEqual(swm.stats()["env_apps"], 1)
-                self.assertGreaterEqual(swm.stats()["env_transitions"], 1)
+                    swm.observe_tool_runs([
+                        {"tool_name": "desktop_uia_inspect", "args": {"window_title": app.title}, "ok": True, "payload": insp},
+                        {"tool_name": "desktop_uia_action", "args": {"window_title": app.title, "query": "chkApprove", "action": "toggle"}, "ok": True, "payload": r_chk},
+                    ])
+                    self.assertGreaterEqual(swm.stats()["env_apps"], 1)
+                    self.assertGreaterEqual(swm.stats()["env_transitions"], 1)
+            finally:
+                dt.close()
 
     def test_eval_pc_control_task_definitions_cold_vs_warm_distinct(self) -> None:
         from eval_pc_control import build_gui_tasks
@@ -966,8 +969,36 @@ class TestFastlyAgent(unittest.TestCase):
         self.assertEqual(normalize_uia_action("get_value"), "read")
         self.assertEqual(normalize_uia_action("explode"), "explode")
 
+        from fastly_agent.llm import ToolCall, format_tool_calls_compact, parse_tool_calls_from_text
+        from fastly_agent.runner import build_system_prompt
+
         self.assertNotIn("<function=TOOL_NAME>", BASE_SYSTEM_PROMPT)
-        self.assertIn("<function=file_read>", BASE_SYSTEM_PROMPT)
+        self.assertIn('<call>{"t":"file_read"', BASE_SYSTEM_PROMPT)
+        self.assertIn("<function=file_read>", build_system_prompt(compact_calls=False))
+        # Compact tool-call round-trip + malformed block preservation
+        c_str = format_tool_calls_compact([
+            ToolCall("0", "desktop_uia_action", {"window_title": "App", "query": "btnSave", "action": "invoke"}),
+            ToolCall("1", "file_read", {"path": "README.md"}),
+        ])
+        cleaned, parsed = parse_tool_calls_from_text("note\n" + c_str + "\n<call>{broken}</call>")
+        self.assertEqual([c.name for c in parsed], ["desktop_uia_action", "file_read"])
+        self.assertEqual(parsed[0].arguments["query"], "btnSave")
+        self.assertIn("<call>{broken}</call>", cleaned)
+        # Bare compact JSON tool line recovery (when model omits <call> wrapper inside ```json fence)
+        _, b_calls = parse_tool_calls_from_text('```json\n{"t":"file_write","a":{"path":"a.py","content":"x=1"}}\n```')
+        self.assertEqual(len(b_calls), 1)
+        self.assertEqual(b_calls[0].name, "file_write")
+        # Unclosed consecutive <call> blocks (mw_05 regression) + truncated tail preservation
+        unclosed = (
+            '<call>{"t":"file_write","a":{"path":"t.py","content":"x=1\\n"}}\n'
+            '<call>{"t":"file_write","a":{"path":"r.ps1","content":"echo ok"}}\n'
+            '<call>{"t":"shell_run","a":{"command":"cut'
+        )
+        u_clean, u_calls = parse_tool_calls_from_text(unclosed)
+        self.assertEqual([c.name for c in u_calls], ["file_write", "file_write"])
+        self.assertEqual(u_calls[0].arguments["path"], "t.py")
+        self.assertEqual(u_calls[1].arguments["path"], "r.ps1")
+        self.assertIn('<call>{"t":"shell_run"', u_clean)
 
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td) / "ws"

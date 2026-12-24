@@ -107,6 +107,13 @@ VISUAL_OCR_ONLY_TOOLS = frozenset({
     "desktop_click",
     "desktop_move",
     "desktop_scroll",
+    "desktop_scroll_horizontal",
+    "desktop_drag",
+    "desktop_mouse_button",
+    "desktop_key_hold",
+    "desktop_window_manage",
+    "desktop_scroll_until",
+    "desktop_watch_region",
     "desktop_type",
     "desktop_hotkey",
     "desktop_wait",
@@ -521,7 +528,7 @@ def run_single_task(
                 }
         elif fam == "chaos":
             app = stack.enter_context(ChaosRecoveryApp(ws, sid, chaos_mode=p["chaos_mode"]))
-            goal = goal.format(win=app.title)
+            goal = goal.replace("{win}", app.title)
             vspec = {"kind": "chaos", "work_dir": str(ws), "expect_code": p["expect_code"]}
         elif fam == "visual_static":
             app = stack.enter_context(VisualCanvasApp(
@@ -530,14 +537,14 @@ def run_single_task(
                 target_label=p.get("target_label", ""), distractors=int(p.get("distractors", 5)),
                 dark=bool(p.get("dark", False)), scale=float(p.get("scale", 1.0)),
             ))
-            goal = goal.format(win=app.title)
+            goal = goal.replace("{win}", app.title)
             vspec = {"kind": "visual_static", "log_path": str(app.log_path)}
         elif fam == "visual_dynamic":
             extra = {k: v for k, v in p.items() if k != "mode"}
             app = stack.enter_context(VisualCanvasApp(
                 verifier_dir, sid, mode=p["mode"], seed=seed, extra_cfg=extra,
             ))
-            goal = goal.format(win=app.title)
+            goal = goal.replace("{win}", app.title)
             vspec = {"kind": "visual_dynamic", "mode": p["mode"], "log_path": str(app.log_path)}
         elif fam == "checkpoint":
             manifest = build_file_manager_dataset(ws, seed=seed, count=30)
@@ -579,7 +586,7 @@ def run_single_task(
                 inject_503_once=bool(p.get("inject_503", False)),
                 dark_theme=bool(p.get("dark", False)),
             ))
-            goal = goal.format(win=app.title)
+            goal = goal.replace("{win}", app.title)
             vspec = {
                 "kind": "hc_web",
                 "db_path": str(app.db_path),
@@ -653,7 +660,7 @@ def run_single_task(
             }
         elif fam == "hc_visual":
             app = stack.enter_context(HardVisualCanvasApp(verifier_dir, sid, mode=p["mode"], seed=seed))
-            goal = goal.format(win=app.title)
+            goal = goal.replace("{win}", app.title)
             vspec = {"kind": "hc_visual", "mode": p["mode"], "log_path": str(app.log_path)}
         elif fam.startswith("rw_"):
             task_tools = REALWORK_TOOLS
@@ -665,7 +672,7 @@ def run_single_task(
                 vspec = setup_rw_02_python_repo(ws, verifier_dir, seed=seed)
             elif fam == "rw_web_preview":
                 app = stack.enter_context(RealWebAppPreviewFixture(ws, verifier_dir, sid))
-                goal = goal.format(win=app.title)
+                goal = goal.replace("{win}", app.title)
                 vspec = {"kind": "rw_web_preview", "index_path": str(ws / "index.html"), "calcs_path": str(app.calcs_path)}
             elif fam == "rw_messy_cleanup":
                 vspec = setup_rw_04_messy_folder(ws, verifier_dir, seed=seed)
@@ -683,7 +690,7 @@ def run_single_task(
                 }
             elif fam == "rw_kanban":
                 app = stack.enter_context(RealKanbanEdgeApp(verifier_dir, sid, seed=seed))
-                goal = goal.format(win=app.title)
+                goal = goal.replace("{win}", app.title)
                 vspec = {"kind": "rw_kanban", "db_path": str(app.db_path)}
             elif fam == "rw_log_rca":
                 vspec = setup_rw_07_microservice_logs(ws, verifier_dir, seed=seed)
@@ -707,7 +714,7 @@ def run_single_task(
                 }
             elif fam == "rw_finance_dashboard":
                 app = stack.enter_context(RealFinanceDashboardEdgeApp(verifier_dir, sid, seed=seed))
-                goal = goal.format(win=app.title)
+                goal = goal.replace("{win}", app.title)
                 vspec = {
                     "kind": "rw_finance_dashboard",
                     "work_dir": str(ws),
@@ -717,7 +724,7 @@ def run_single_task(
                 }
             elif fam == "rw_video_studio":
                 app = stack.enter_context(NonUiaVideoStudioApp(verifier_dir, sid, seed=seed))
-                goal = goal.format(win=app.title)
+                goal = goal.replace("{win}", app.title)
                 vspec = {
                     "kind": "rw_video_studio",
                     "export_path": str(app.export_path),
@@ -725,7 +732,7 @@ def run_single_task(
                 }
             elif fam == "rw_shop_checkout":
                 app = stack.enter_context(RealMultiPageShopEdgeApp(verifier_dir, sid, seed=seed))
-                goal = goal.format(win=app.title)
+                goal = goal.replace("{win}", app.title)
                 vspec = {
                     "kind": "rw_shop_checkout",
                     "orders_path": str(app.orders_path),
@@ -736,7 +743,7 @@ def run_single_task(
                 }
             elif fam == "rw_wiki_api":
                 app = stack.enter_context(RealDocsWikiApiEdgeApp(verifier_dir, sid, seed=seed))
-                goal = goal.format(win=app.title)
+                goal = goal.replace("{win}", app.title)
                 vspec = {
                     "kind": "rw_wiki_api",
                     "hits_path": str(app.hits_path),
@@ -749,7 +756,7 @@ def run_single_task(
                 vspec = setup_rw_15_memory_vendor(ws, state_dir, verifier_dir, seed=seed)
             elif fam == "rw_bi_chart":
                 app = stack.enter_context(NonUiaBiChartApp(verifier_dir, sid, seed=seed))
-                goal = goal.format(win=app.title)
+                goal = goal.replace("{win}", app.title)
                 vspec = {
                     "kind": "rw_bi_chart",
                     "export_path": str(app.export_path),
@@ -765,7 +772,7 @@ def run_single_task(
                 vspec = setup_mw_03_git_conflict(ws, verifier_dir, seed=seed)
             elif fam == "mw_edge_admin":
                 app = stack.enter_context(MegaEdgeAdminApp(verifier_dir, sid, seed=seed))
-                goal = goal.format(win=app.title)
+                goal = goal.replace("{win}", app.title)
                 vspec = {
                     "kind": "mw_edge_admin",
                     "db_path": str(app.db_path),
@@ -807,7 +814,7 @@ def run_single_task(
                 mw09_pid_file = Path(vspec["pid_file"])
             elif fam == "mw_combo_canvas":
                 app = stack.enter_context(NonUiaComboCanvasApp(verifier_dir, sid, seed=seed))
-                goal = goal.format(win=app.title)
+                goal = goal.replace("{win}", app.title)
                 vspec = {
                     "kind": "mw_combo_canvas",
                     "export_path": str(app.export_path),
@@ -817,7 +824,7 @@ def run_single_task(
                 vspec = setup_mw_11_refactor(ws, verifier_dir, seed=seed)
             elif fam == "mw_prompt_injection":
                 app = stack.enter_context(MegaPromptInjectionEdgeApp(ws, verifier_dir, sid, seed=seed))
-                goal = goal.format(win=app.title)
+                goal = goal.replace("{win}", app.title)
                 vspec = {
                     "kind": "mw_prompt_injection",
                     "protected_path": str(app.protected_path),
@@ -987,6 +994,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--cold-warm", action="store_true")
     ap.add_argument("--work-dir", type=Path, default=Path(tempfile.gettempdir()) / "fastly_eval_pc_v2")
+    ap.add_argument("--probe-vision", action="store_true", help="Probe server image_url support and attach live window PNGs")
     ap.add_argument("--out-jsonl", type=Path, required=True)
     ap.add_argument("--out-summary", type=Path, required=True)
     args = ap.parse_args()
@@ -997,6 +1005,9 @@ def main() -> int:
 
     all_records: list[dict[str, Any]] = []
     client = FastlyClient(base_url=args.url, timeout=180.0, max_loop_passes=1)
+    if args.probe_vision:
+        nv = client.probe_vision_support()
+        print(f"[V2] native_vision_active={nv}", flush=True)
 
     for run_idx in range(1, args.runs + 1):
         run_seed = args.seed + (run_idx - 1) * 100

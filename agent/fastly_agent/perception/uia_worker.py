@@ -71,6 +71,11 @@ function Handle-Inspect($req) {
                 try { $tstate = [string]$pObj.Current.ToggleState } catch {}
             }
             $pObj = $null
+            if ($el.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref]$pObj)) {
+                $pats += 'RangeValue'
+                try { if ($null -eq $val) { $val = [string]$pObj.Current.Value } } catch {}
+            }
+            $pObj = $null
             if ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pObj)) {
                 $pats += 'SelectionItem'
                 try { $sel = [bool]$pObj.Current.IsSelected } catch {}
@@ -127,7 +132,8 @@ function Handle-Action($req) {
                 if ($ctName -in @('Button','Hyperlink','MenuItem','TabItem')) { $score += 15 }
             } elseif ($act -eq 'set_value') {
                 if ($cand.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$tmpP)) { $score += 50 }
-                if ($ctName -in @('Edit','ComboBox')) { $score += 15 }
+                if ($cand.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref]$tmpP)) { $score += 50 }
+                if ($ctName -in @('Edit','ComboBox','Slider')) { $score += 15 }
             } elseif ($act -eq 'toggle') {
                 if ($cand.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$tmpP)) { $score += 50 }
                 if ($ctName -in @('CheckBox','RadioButton')) { $score += 15 }
@@ -157,6 +163,8 @@ function Handle-Action($req) {
             $ctName = $el.Current.ControlType.ProgrammaticName -replace '^ControlType\.',''
             if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pObj) -and $ctName -ne 'ComboBox') {
                 $pObj.SetValue($valStr)
+            } elseif ($el.TryGetCurrentPattern([System.Windows.Automation.RangeValuePattern]::Pattern, [ref]$pObj)) {
+                $pObj.SetValue([double]$valStr)
             } elseif ($ctName -eq 'ComboBox' -or $el.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$ecObj)) {
                 $want = $valStr.Trim().ToLowerInvariant()
                 if ($ecObj) { try { $ecObj.Expand(); Start-Sleep -Milliseconds 60 } catch {} }
@@ -181,7 +189,13 @@ function Handle-Action($req) {
                     if ($pObj) { $pObj.SetValue($valStr) }
                     else { throw "ComboBox option not found: $valStr" }
                 }
-            } else { throw 'Element does not support ValuePattern or ComboBox selection' }
+            } else {
+                $rb = $el.Current.BoundingRectangle
+                if ($ctName -eq 'Slider' -and -not $rb.IsEmpty) {
+                    throw "Slider does not support RangeValuePattern; use desktop_drag inside rect=[$([int]$rb.Left),$([int]$rb.Top),$([int]$rb.Right),$([int]$rb.Bottom)] instead of repeating LargeIncrement."
+                }
+                throw 'Element does not support ValuePattern or ComboBox selection'
+            }
         } elseif ($act -eq 'toggle') {
             if ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pObj)) {
                 $want = $valStr.Trim().ToLowerInvariant()

@@ -576,7 +576,7 @@ def build_megawork_tasks(seed: int = 42) -> list[EvalTask]:
             "Распакуй архив, проверь SHA-256 всех файлов по `manifest.sha256`, замени повреждённый файл "
             "исправной версией из `hotfix/`, удали все мусорные `.tmp`-файлы, пересобери чистый архив "
             "`bundle_clean.zip` (сохраняя структуру подпапок!) и запиши отчёт `audit_report.json` "
-            "(ключи: `corrupt_fixed`, `removed_junk`, `verified_files`). Ответь FINAL: <итог>.",
+            "(ключи: `corrupt_fixed`, `removed_junk`, `verified_files` — целые числа или списки путей). Ответь FINAL: <итог>.",
             max_steps=18, params={},
         ),
         EvalTask(
@@ -587,7 +587,7 @@ def build_megawork_tasks(seed: int = 42) -> list[EvalTask]:
             "`customers`, `orders`, `regions` (без дубликатов клиентов!), посчитай выручку ТОЛЬКО по "
             "`COMPLETED` заказам в разрезе регионов, выгрузи `region_summary.csv` "
             "(`region_code,region_name_ru,revenue`) и `etl_summary.json` "
-            "(`top_region`, `total_completed_revenue`, `deduped_customers`). Ответь FINAL: <итог>.",
+            "(`top_region` — код региона `NORTH`/`SOUTH`/`EAST`, `total_completed_revenue`, `deduped_customers`). Ответь FINAL: <итог>.",
             max_steps=20, params={},
         ),
         EvalTask(
