@@ -1,0 +1,620 @@
+diff --git a/mflashkv-wincuda/src/win_cuda/host.cu b/mflashkv-wincuda/src/win_cuda/host.cu
+--- a/mflashkv-wincuda/src/win_cuda/host.cu
++++ b/mflashkv-wincuda/src/win_cuda/host.cu
+@@ -5,6 +5,7 @@
+ 
+ #define MFLASHKV_BUILD_DLL
+ #include "mflashkv_c.h"
++#include "io_proof.hpp"
+ #include "mflashkv/win_cuda.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -102,6 +103,21 @@
+     std::atomic<uint64_t> async_write_blocks{0};
+     std::atomic<uint64_t> errors{0};
+ 
++    const bool proof_enabled = mflashkv::proof::valid_nonce(std::getenv("STRATA_MFLASHKV_PROOF_NONCE"));
++    mflashkv::proof::CompletionMeter exact_io; // protected by io_mu
++
++    void note_completion(bool is_write, IoOpSlot& slot) {
++        if (!proof_enabled) return;
++        DWORD actual = 0;
++        // A successful dequeue of a batch does not mean each IRP succeeded.
++        const BOOL okay = GetOverlappedResult(handle, &slot.ov, &actual, FALSE);
++        if (!okay && !is_write && GetLastError() == ERROR_HANDLE_EOF) {
++            exact_io.eof();
++            return;
++        }
++        exact_io.observe(is_write, okay != FALSE, slot.expected_bytes, actual);
++    }
++
+     // Synchronizes overlapping reads/writes on the Win32 handle + IOCP.
+     std::mutex io_mu;
+ 
+@@ -138,13 +154,19 @@
+                               uint32_t count) {
+         if (count == 0)
+             return 0;
+-        if (is_write && !writable)
++        if (proof_enabled && exact_io.data.unsettled != 0)
++            return -EIO; // Never reuse diagnostic slots after uncertain dequeue.
++        if (is_write && !writable) {
++            if (proof_enabled) exact_io.fail();
+             return -EACCES;
++        }
+ 
+         const size_t total_bytes = size_t(count) * kPageBytes;
+         uint8_t* aligned_buf = ensure_bounce(total_bytes);
+-        if (!aligned_buf)
++        if (!aligned_buf) {
++            if (proof_enabled) exact_io.fail();
+             return -ENOMEM;
++        }
+         if (is_write)
+             std::memcpy(aligned_buf, caller_buf, total_bytes);
+ 
+@@ -166,6 +188,7 @@
+         for (uint32_t i = 0; i < count;) {
+             uint64_t b0 = block_ids[i];
+             if (b0 >= num_blocks) {
++                if (proof_enabled) exact_io.fail();
+                 errors.fetch_add(1, std::memory_order_relaxed);
+                 return -ERANGE;
+             }
+@@ -198,6 +221,9 @@
+                     DWORD gle = GetLastError();
+                     std::fprintf(stderr, "MFlashKV IOCP GetQueuedCompletionStatusEx failed: gle=%lu inflight=%u\n",
+                                  static_cast<unsigned long>(gle), inflight);
++                    // The pinned implementation may leave outstanding IRPs here.
++                    // Keep the entire witness session invalid until reopen.
++                    if (proof_enabled) exact_io.abandon();
+                     errors.fetch_add(1, std::memory_order_relaxed);
+                     return -EIO;
+                 }
+@@ -205,6 +231,7 @@
+                     IoOpSlot* psl = reinterpret_cast<IoOpSlot*>(entries[k].lpOverlapped);
+                     uint32_t sid = static_cast<uint32_t>(psl - slots.data());
+                     IoOpSlot& sl = slots[sid];
++                    note_completion(is_write, sl);
+                     DWORD xfer = entries[k].dwNumberOfBytesTransferred;
+                     if (xfer != sl.expected_bytes) {
+                         if (!is_write && xfer < sl.expected_bytes) {
+@@ -247,9 +274,11 @@
+                     if (gle == ERROR_IO_PENDING) {
+                         ++inflight;
+                     } else if (!is_write && gle == ERROR_HANDLE_EOF) {
++                        if (proof_enabled) exact_io.eof();
+                         std::memset(ptr, 0, sl.expected_bytes);
+                         free_slots.push_back(sid);
+                     } else {
++                        if (proof_enabled) exact_io.fail();
+                         std::fprintf(stderr, "MFlashKV %s failed: gle=%lu block=%llu len=%u\n",
+                                      is_write ? "WriteFile" : "ReadFile",
+                                      static_cast<unsigned long>(gle),
+@@ -261,6 +290,7 @@
+                     }
+                 } else {
+                     if (skip_on_success) {
++                        note_completion(is_write, sl);
+                         DWORD xfer = static_cast<DWORD>(sl.ov.InternalHigh);
+                         if (!is_write && xfer < sl.expected_bytes) {
+                             std::memset(ptr + xfer, 0, sl.expected_bytes - xfer);
+@@ -519,6 +549,16 @@
+     out->errors = file->errors.load(std::memory_order_relaxed);
+ }
+ 
++MFLASHKV_API int mflashkv_file_io_proof_v1(MFlashKvFile* file, MFlashKvIoProofV1* out) {
++    if (!file || !out || !file->proof_enabled)
++        return -EINVAL;
++    file->drain_async();
++    std::lock_guard<std::mutex> lk(file->io_mu);
++    *out = file->exact_io.data;
++    out->unbuffered = file->no_buffering ? 1 : 0;
++    return 0;
++}
++
+ } // extern "C"
+ 
+ // ---------------- Full mflashkv::win_cuda C++ CUDA Backend ----------------
+diff --git a/mflashkv-wincuda/src/win_cuda/io_proof.hpp b/mflashkv-wincuda/src/win_cuda/io_proof.hpp
+new file mode 100644
+--- /dev/null
++++ b/mflashkv-wincuda/src/win_cuda/io_proof.hpp
+@@ -0,0 +1,40 @@
++#pragma once
++
++// Completion evidence is not the old requested-block/syscall telemetry.
++#include "mflashkv_c.h"
++#include <cstdint>
++#include <limits>
++
++namespace mflashkv::proof {
++inline bool valid_nonce(const char* x) {
++    if (!x) return false;
++    for (unsigned i = 0; i != 32; ++i) {
++        const char c = x[i];
++        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
++    }
++    return x[32] == '\0';
++}
++
++// Accessed only under io_mu. No per-request/caller data is held here.
++// Count full, positively successful device-handle transfers even in a mixed
++// batch, but report every short/error separately for a fail-closed reviewer.
++struct CompletionMeter {
++    MFlashKvIoProofV1 data{};
++    void fail() { add(data.failed_operations, 1); }
++    void eof() { add(data.eof_reads, 1); fail(); }
++    void abandon() { data.unsettled = 1; fail(); }
++    void observe(bool write, bool success, std::uint32_t expected, std::uint32_t transferred) {
++        if (!success || expected == 0) { fail(); return; }
++        if (transferred != expected) { add(data.short_operations, 1); fail(); return; }
++        add(write ? data.completed_write_bytes : data.completed_read_bytes, transferred);
++    }
++private:
++    void add(std::uint64_t& field, std::uint64_t amount) {
++        if (amount > (std::numeric_limits<std::uint64_t>::max)() - field) {
++            data.overflow = 1;
++            return;
++        }
++        field += amount;
++    }
++};
++}
+diff --git a/mflashkv-wincuda/src/win_cuda/mflashkv_c.h b/mflashkv-wincuda/src/win_cuda/mflashkv_c.h
+--- a/mflashkv-wincuda/src/win_cuda/mflashkv_c.h
++++ b/mflashkv-wincuda/src/win_cuda/mflashkv_c.h
+@@ -28,6 +28,18 @@
+     uint64_t errors;
+ } MFlashKvStats;
+ 
++// Exact cumulative completion evidence; leave old MFlashKvStats ABI unchanged.
++typedef struct MFlashKvIoProofV1 {
++    uint64_t completed_read_bytes;
++    uint64_t completed_write_bytes;
++    uint64_t failed_operations;
++    uint64_t short_operations;
++    uint64_t eof_reads;
++    uint64_t overflow;
++    uint64_t unsettled;
++    uint64_t unbuffered;
++} MFlashKvIoProofV1;
++
+ // Open or create a 4 KiB-sector-aligned NVMe backing file using Win32 OVERLAPPED + NO_BUFFERING + IOCP.
+ // Safe to call from host setup; all subsequent read/write_host calls perform ZERO CUDA API calls
+ // and are 100% legal inside cuLaunchHostFunc (CUDA Graph callbacks).
+@@ -69,6 +81,10 @@
+ // Query cumulative telemetry.
+ MFLASHKV_API void mflashkv_file_stats(const MFlashKvFile* file, MFlashKvStats* out);
+ 
++// Experimental phase fence. Drain queued writes; snapshot under io_mu.
++// Requires STRATA_MFLASHKV_PROOF_NONCE at file construction.
++MFLASHKV_API int mflashkv_file_io_proof_v1(MFlashKvFile* file, MFlashKvIoProofV1* out);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/mflashkv-wincuda/tests/io_proof_v1.cpp b/mflashkv-wincuda/tests/io_proof_v1.cpp
+new file mode 100644
+--- /dev/null
++++ b/mflashkv-wincuda/tests/io_proof_v1.cpp
+@@ -0,0 +1,33 @@
++// Portable logic fixture only: never opens a Windows file or submits an IOCP packet.
++#include "../src/win_cuda/io_proof.hpp"
++#include <cassert>
++#include <cstdint>
++
++int main() {
++    using namespace mflashkv::proof;
++    static_assert(sizeof(MFlashKvIoProofV1) == 8 * sizeof(std::uint64_t));
++    assert(valid_nonce("0123456789abcdef0123456789abcdef"));
++    assert(!valid_nonce(nullptr));
++    assert(!valid_nonce("0123456789abcdef"));
++    assert(!valid_nonce("0123456789abcdef0123456789abcdEf"));
++    assert(!valid_nonce("0123456789abcdef0123456789abcdef0"));
++    CompletionMeter m;
++    assert(m.data.completed_read_bytes == 0 && m.data.completed_write_bytes == 0);
++    // Merely queuing three pages does not notify the completion meter.
++    assert(m.data.completed_write_bytes == 0);
++    m.observe(false,true,4096,4096);
++    m.observe(true,true,8192,8192);
++    m.observe(false,false,4096,4096); // queue returned a packet but this IRP failed
++    m.observe(false,true,4096,256);   // zero-filled suffix not evidence
++    m.observe(true,true,4096,2048);
++    m.eof();
++    m.abandon();                     // dequeue wait failed with outstanding IRPs
++    assert(m.data.completed_read_bytes == 4096);
++    assert(m.data.completed_write_bytes == 8192);
++    assert(m.data.short_operations == 2);
++    assert(m.data.eof_reads == 1);
++    assert(m.data.failed_operations == 5 && m.data.unsettled == 1);
++    m.data.completed_read_bytes = UINT64_MAX;
++    m.observe(false,true,4096,4096);
++    assert(m.data.overflow == 1 && m.data.completed_read_bytes == UINT64_MAX);
++}
+diff --git a/src/gpu_model.rs b/src/gpu_model.rs
+--- a/src/gpu_model.rs
++++ b/src/gpu_model.rs
+@@ -4478,6 +4478,14 @@
+         Ok(())
+     }
+ 
++    /// Experimental phase fence; synchronous and not part of the production perf path.
++    pub fn mflashkv_io_proof_snapshot(&self) -> Option<crate::mflashkv::IoSnapshot> {
++        if self.next.is_some() { return None; } // no partial multi-device proof
++        let mf = self.mflashkv.as_ref()?;
++        self.gpu.sync().ok()?;
++        mf.ssd.io_proof_snapshot()
++    }
++
+     /// Flush dirty MFlashKV VRAM blocks to NVMe SSD asynchronously (zero decode stall!).
+     pub(super) fn mflashkv_flush_dirty(&self, flush_partial: bool) -> anyhow::Result<()> {
+         let Some(mf) = &self.mflashkv else { return Ok(()); };
+@@ -4565,6 +4573,7 @@
+             }
+         }
+         if let Some((b0, slot0)) = reload_first {
++            mf.ssd.note_proof_misses(1, 0);
+             let page_ids: Vec<u64> = {
+                 let lp = lp_arc.lock().unwrap();
+                 (0..mf.pages_per_blk).map(|part| lp.ssd_page_of(b0 as usize, part)).collect()
+@@ -4633,6 +4642,7 @@
+                     }
+                 }
+             }
++            mf.ssd.note_proof_misses(misses.len(), 0);
+             // Fetch any cache misses from NVMe SSD in coalesced waves into VRAM pool slots.
+             for wave in misses.chunks(max_miss_wave) {
+                 let slots_h = unsafe { std::slice::from_raw_parts_mut(mf.stage.miss_slots_h, wave.len()) };
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -4941,7 +4941,7 @@
+         Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
+     };
+     // A malformed request gets a 400 (best effort: the client may be gone) and is still logged.
+-    let serve::Request { method, path, host, auth, json, body, .. } = match q {
++    let serve::Request { method, path, host, auth, json, body, proxied, fastly_bench_nonce, .. } = match q {
+         Ok(q) => q,
+         Err(err) => {
+             let _ = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
+@@ -5245,6 +5245,23 @@
+             let n = room(e, ids.len(), req.max_tokens.unwrap_or(usize::MAX).min(s.max_tokens));
+             if n == 0 { return send(&mut w, "400 Bad Request", json!({"error": {"message": serve::too_long(ids.len(), e.ctx), "type": "invalid_request_error"}})); }
+             let id = format!("chatcmpl-{i}");
++            // Explicit capture on one local, unproxied admin chat only. Do not
++            // use the nonce as a credential or include any prompt in the log.
++            let proof_nonce = fastly_bench_nonce.as_deref().filter(|nonce| {
++                req.stream && !anth && images.is_empty() && req.tools.is_empty() && e.parallel == 1
++                    && who.admin && !proxied
++                    && w.peer_addr().is_ok_and(|a| a.ip().is_loopback())
++                    && w.local_addr().is_ok_and(|a| a.ip().is_loopback())
++                    && std::env::var("STRATA_MFLASHKV_PROOF_NONCE").is_ok_and(|wanted| wanted == *nonce)
++            });
++            let io_fence = |runner: &Runner| match runner {
++                Runner::Gpu(g) if proof_nonce.is_some() => g.mflashkv_io_proof_snapshot(),
++                _ => None,
++            };
++            let io_start = io_fence(r);
++            let mut io_prefill = None;
++            let mut proof_runner_tokens = None;
++            let mut proof_same_ids = false;
+             let chunk = |delta: serde_json::Value, finish: Option<&str>| json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": name,
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+             // With tools, a stream holds back the text from a `<tool_call>` tag on until the reply is parsed.
+@@ -5291,6 +5308,11 @@
+                     }
+                     None => r.chat(tok, &prompt, &tpl.render(&req.messages[..n_hist], &req.tools, req.think.unwrap_or(e.think_default), preserve, false), &system, &mut _live)?,
+                 }))?;
++                if io_start.is_some() {
++                    proof_runner_tokens = Some(chat_ids.len());
++                    proof_same_ids = chat_ids == ids;
++                    io_prefill = io_fence(r);
++                }
+                 (_, logits, cached) = (chat_ids, chat_logits, chat_cached);
+                 _live.prefill_cached(cached);
+                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }
+@@ -5348,6 +5370,29 @@
+                 _ => String::new(),
+             };
+             let decoded = t1.elapsed();
++            if let (Some(nonce), Some(start)) = (proof_nonce, io_start) {
++                let io_end = io_fence(r);
++                let witness = |x: rusting_strata::mflashkv::IoSnapshot| json!({
++                    "completed_read_bytes": x.io.completed_read_bytes,
++                    "completed_write_bytes": x.io.completed_write_bytes,
++                    "failed_operations": x.io.failed_operations, "short_operations": x.io.short_operations,
++                    "eof_reads": x.io.eof_reads, "unbuffered": x.io.unbuffered == 1,
++                    "overflow": x.io.overflow, "unsettled": x.io.unsettled,
++                    "logical_misses": x.logical_misses, "stage_truncations": x.stage_truncations,
++                    "stage_dropped_misses": x.stage_dropped_misses, "rejected_ffi_calls": x.rejected_ffi_calls,
++                });
++                let ordered = io_prefill.is_some_and(|p| p.follows(&start)
++                    && io_end.is_some_and(|last| last.follows(&p)));
++                say!("mflashkv-io-proof-v1: {}", json!({
++                    "schema": "rustingstrata.mflashkv.io-proof.v1",
++                    "run_nonce": nonce, "request_id": id, "loop_passes": active_lp,
++                    "rendered_tokens": ids.len(), "runner_tokens": proof_runner_tokens,
++                    "identical_prompt_ids": proof_same_ids, "cached_tokens": cached,
++                    "prefill_done": prefilled, "decode_returned": res.is_ok(), "ordered": ordered,
++                    "page_bytes": rusting_strata::mflashkv::PAGE_BYTES,
++                    "start": witness(start), "after_prefill": io_prefill.map(witness), "after_decode": io_end.map(witness),
++                }));
++            }
+             let ms = |d: Duration| d.as_secs_f64() * 1e3;
+             let mut last = serve::Last { at: created, model: name.into(), system_tokens: n_system, cached_tokens: cached,
+                 prompt_tokens: ids.len(), completion_tokens: k, prefill_ms: ms(t1 - t0), decode_ms: ms(decoded), finish: String::new() };
+diff --git a/src/mflashkv.rs b/src/mflashkv.rs
+--- a/src/mflashkv.rs
++++ b/src/mflashkv.rs
+@@ -9,9 +9,12 @@
+ use libloading::Library;
+ use std::ffi::CString;
+ use std::path::{Path, PathBuf};
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, OnceLock};
+ 
++mod proof;
++pub use proof::{IoProofV1, IoSnapshot, valid_proof_nonce};
++
+ pub const PAGE_BYTES: usize = 4096;
+ pub const QSA_BLK_TOKS: usize = 4;
+ /// Maximum missed QSA blocks staged in one decode/verify wave (32 MiB / 4 KiB = 8192 pages).
+@@ -89,6 +92,7 @@
+ type FnWriteAsync = unsafe extern "C" fn(*mut MFlashKvFileOpaque, *const u64, *const u8, u32) -> i32;
+ type FnDrain = unsafe extern "C" fn(*mut MFlashKvFileOpaque) -> i32;
+ type FnStats = unsafe extern "C" fn(*const MFlashKvFileOpaque, *mut MFlashKvStats);
++type FnIoProof = unsafe extern "C" fn(*mut MFlashKvFileOpaque, *mut IoProofV1) -> i32;
+ 
+ struct DllApi {
+     _lib: Library,
+@@ -99,6 +103,7 @@
+     write_blocks_async: FnWriteAsync,
+     drain_writes: FnDrain,
+     stats: FnStats,
++    io_proof: Option<FnIoProof>,
+ }
+ 
+ unsafe impl Send for DllApi {}
+@@ -163,6 +168,7 @@
+                         Ok(f) => *f,
+                         Err(e) => { last_err = format!("{}: {e}", p.display()); continue; }
+                     };
++                    let io_proof = lib.get::<FnIoProof>(b"mflashkv_file_io_proof_v1\0").ok().map(|symbol| *symbol);
+                     crate::say!("MFlashKV: loaded {}", p.display());
+                     return Ok(DllApi {
+                         _lib: lib,
+@@ -173,6 +179,7 @@
+                         write_blocks_async,
+                         drain_writes,
+                         stats,
++                        io_proof,
+                     });
+                 },
+                 Err(e) => last_err = format!("{}: {e}", p.display()),
+@@ -191,6 +198,11 @@
+     handle: *mut MFlashKvFileOpaque,
+     pub path: PathBuf,
+     pub total_pages: u64,
++    proof_enabled: bool,
++    proof_misses: AtomicU64,
++    proof_truncations: AtomicU64,
++    proof_dropped: AtomicU64,
++    proof_ffi_rejections: AtomicU64,
+ }
+ 
+ unsafe impl Send for SsdStore {}
+@@ -220,6 +232,12 @@
+             handle,
+             path: path.to_path_buf(),
+             total_pages,
++            proof_enabled: api.io_proof.is_some()
++                && std::env::var("STRATA_MFLASHKV_PROOF_NONCE").is_ok_and(|s| valid_proof_nonce(&s)),
++            proof_misses: AtomicU64::new(0),
++            proof_truncations: AtomicU64::new(0),
++            proof_dropped: AtomicU64::new(0),
++            proof_ffi_rejections: AtomicU64::new(0),
+         })
+     }
+ 
+@@ -228,7 +246,7 @@
+         if page_ids.is_empty() {
+             return 0;
+         }
+-        unsafe { (self.api.read_blocks)(self.handle, page_ids.as_ptr(), aligned_dst, page_ids.len() as u32) }
++        self.proof_return(unsafe { (self.api.read_blocks)(self.handle, page_ids.as_ptr(), aligned_dst, page_ids.len() as u32) })
+     }
+ 
+     #[inline]
+@@ -236,7 +254,7 @@
+         if page_ids.is_empty() {
+             return 0;
+         }
+-        unsafe { (self.api.write_blocks)(self.handle, page_ids.as_ptr(), aligned_src, page_ids.len() as u32) }
++        self.proof_return(unsafe { (self.api.write_blocks)(self.handle, page_ids.as_ptr(), aligned_src, page_ids.len() as u32) })
+     }
+ 
+     #[inline]
+@@ -244,15 +262,44 @@
+         if page_ids.is_empty() {
+             return 0;
+         }
+-        unsafe { (self.api.write_blocks_async)(self.handle, page_ids.as_ptr(), src, page_ids.len() as u32) }
++        self.proof_return(unsafe { (self.api.write_blocks_async)(self.handle, page_ids.as_ptr(), src, page_ids.len() as u32) })
+     }
+ 
+     pub fn drain_writes(&self) {
+-        unsafe {
+-            let _ = (self.api.drain_writes)(self.handle);
++        let _ = self.proof_return(unsafe { (self.api.drain_writes)(self.handle) });
++    }
++
++    fn proof_return(&self, rc: i32) -> i32 {
++        if rc != 0 && self.proof_enabled {
++            self.proof_ffi_rejections.fetch_add(1, Ordering::Relaxed);
+         }
++        rc
+     }
+ 
++    pub(crate) fn note_proof_misses(&self, misses: usize, dropped: usize) {
++        if !self.proof_enabled { return; }
++        if misses != 0 { self.proof_misses.fetch_add(misses as u64, Ordering::Relaxed); }
++        if dropped != 0 {
++            self.proof_truncations.fetch_add(1, Ordering::Relaxed);
++            self.proof_dropped.fetch_add(dropped as u64, Ordering::Relaxed);
++        }
++    }
++
++    pub(crate) fn io_proof_snapshot(&self) -> Option<IoSnapshot> {
++        if !self.proof_enabled { return None; }
++        let query = self.api.io_proof?;
++        let mut io = IoProofV1::default();
++        let rc = unsafe { query(self.handle, &mut io) };
++        if rc != 0 { return None; }
++        Some(IoSnapshot {
++            io,
++            logical_misses: self.proof_misses.load(Ordering::Relaxed),
++            stage_truncations: self.proof_truncations.load(Ordering::Relaxed),
++            stage_dropped_misses: self.proof_dropped.load(Ordering::Relaxed),
++            rejected_ffi_calls: self.proof_ffi_rejections.load(Ordering::Relaxed),
++        })
++    }
++
+     pub fn stats(&self) -> MFlashKvStats {
+         let mut st = MFlashKvStats::default();
+         unsafe { (self.api.stats)(self.handle, &mut st) };
+@@ -706,6 +753,7 @@
+         );
+     }
+     let n_miss = miss_blocks.len().min(max_miss_blks);
++    ctx.ssd.note_proof_misses(miss_blocks.len(), miss_blocks.len() - n_miss);
+     if n_miss > 0 {
+         let mut page_ids = Vec::with_capacity(n_miss * pages_per_blk as usize);
+         for (i, &(b, slot)) in miss_blocks[..n_miss].iter().enumerate() {
+diff --git a/src/mflashkv/proof.rs b/src/mflashkv/proof.rs
+new file mode 100644
+--- /dev/null
++++ b/src/mflashkv/proof.rs
+@@ -0,0 +1,80 @@
++//! Experimental counter ABI and pure snapshot validation. No CUDA dependencies.
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct IoProofV1 {
++    pub completed_read_bytes: u64,
++    pub completed_write_bytes: u64,
++    pub failed_operations: u64,
++    pub short_operations: u64,
++    pub eof_reads: u64,
++    pub overflow: u64,
++    pub unsettled: u64,
++    pub unbuffered: u64,
++}
++
++#[derive(Clone, Copy, Debug, Default)]
++pub struct IoSnapshot {
++    pub io: IoProofV1,
++    pub logical_misses: u64,
++    pub stage_truncations: u64,
++    pub stage_dropped_misses: u64,
++    pub rejected_ffi_calls: u64,
++}
++
++pub fn valid_proof_nonce(s: &str) -> bool {
++    s.len() == 32 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
++}
++
++impl IoSnapshot {
++    /// A valid counter sequence can include errors and truncations; the
++    /// downstream evidence gate must then reject it, not hide the affected run.
++    pub fn follows(&self, before: &Self) -> bool {
++        self.io.overflow == 0 && before.io.overflow == 0
++            && self.io.unsettled == 0 && before.io.unsettled == 0
++            && self.io.unbuffered == 1 && before.io.unbuffered == 1
++            && self.io.completed_read_bytes >= before.io.completed_read_bytes
++            && self.io.completed_write_bytes >= before.io.completed_write_bytes
++            && self.io.failed_operations >= before.io.failed_operations
++            && self.io.short_operations >= before.io.short_operations
++            && self.io.eof_reads >= before.io.eof_reads
++            && self.logical_misses >= before.logical_misses
++            && self.stage_truncations >= before.stage_truncations
++            && self.stage_dropped_misses >= before.stage_dropped_misses
++            && self.rejected_ffi_calls >= before.rejected_ffi_calls
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn exact_nonce() {
++        assert!(valid_proof_nonce("0123456789abcdef0123456789abcdef"));
++        assert!(!valid_proof_nonce("0123456789abcdef0123456789abcdeF"));
++        assert!(!valid_proof_nonce("0123456789abcdef"));
++    }
++    #[test]
++    fn ffi_layout() { assert_eq!(std::mem::size_of::<IoProofV1>(), 64); }
++    #[test]
++    fn reset_buffered_and_overflow_rejected() {
++        let start = IoSnapshot{io:IoProofV1{unbuffered:1,..IoProofV1::default()},..IoSnapshot::default()};
++        let mut next = start;
++        next.io.completed_write_bytes = 4096;
++        next.logical_misses = 555; // no effect on successful I/O byte counters
++        next.stage_truncations = 1;
++        next.stage_dropped_misses = 71;
++        assert!(next.follows(&start));
++        assert_eq!(next.io.completed_read_bytes,0);
++        assert!(!start.follows(&next));
++        let mut buffered = next;
++        buffered.io.unbuffered = 0;
++        assert!(!buffered.follows(&start));
++        let mut tainted = start;
++        tainted.io.unsettled = 1;
++        assert!(!next.follows(&tainted));
++        assert!(!tainted.follows(&start));
++        next.io.overflow = 1;
++        assert!(!next.follows(&start));
++    }
++}
+diff --git a/src/serve.rs b/src/serve.rs
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -19,6 +19,8 @@
+     pub origin: String,
+     pub cors_headers: String,
+     pub body: Vec<u8>,
++    /// A valid, non-duplicate opt-in local benchmark header. Not authentication.
++    pub fastly_bench_nonce: Option<String>,
+     /// Set by the accept loop for a streamed chat that waits in the queue (`Queued`).
+     pub queued: Option<std::sync::Arc<Queued>>,
+ }
+@@ -37,6 +39,7 @@
+     let (method, path) = (it.next().context("empty request")?.to_string(), it.next().context("no path")?.to_string());
+     let (mut len, mut host, mut auth, mut json, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false);
+     let (mut origin, mut cors_headers) = (String::new(), String::new());
++    let (mut proof_header_seen, mut fastly_bench_nonce) = (false, None);
+     loop {
+         line.clear();
+         if h.read_line(&mut line)? == 0 { bail!("headers cut off or too long"); }
+@@ -55,13 +58,19 @@
+             "forwarded" | "x-real-ip" => proxied = true,
+             "origin" => origin = v.to_string(),
+             "access-control-request-headers" => cors_headers = v.to_string(),
++            "x-fastly-bench-nonce" => {
++                fastly_bench_nonce = if !proof_header_seen && crate::mflashkv::valid_proof_nonce(v) {
++                    Some(v.to_owned())
++                } else { None };
++                proof_header_seen = true;
++            }
+             _ if k.starts_with("x-forwarded-") => proxied = true,
+             _ => {}
+         }
+     }
+     // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more,
+     // but only from someone the guard lets in.
+-    let mut q = Request { method, path, host, auth, json, proxied, origin, cors_headers, body: Vec::new(), queued: None };
++    let mut q = Request { method, path, host, auth, json, proxied, origin, cors_headers, body: Vec::new(), queued: None, fastly_bench_nonce };
+     let max: usize = match q.path.split('?').next().unwrap_or_default() {
+         "/api/chat" if q.method == "POST" && big(&q) => 256 << 20,
+         "/api/sandbox/file" if q.method == "POST" && big(&q) => 48 << 20,
