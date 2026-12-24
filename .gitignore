@@ -3,11 +3,14 @@
 !/benchmark/profile.example.json
 !/docs/model-budget-example.json
 *.jsonl
+!/results/pc_agent_v2_metrics.jsonl
 *.ndjson
 *.log
 *.trace
 /out/
-/results/
+/results/*
+!/results/PC_AGENT_V2.md
+!/results/pc_agent_v2_metrics.jsonl
 /logs/
 
 # Credentials, credentials configuration and end-user materials
